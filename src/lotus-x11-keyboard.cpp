@@ -210,11 +210,31 @@ namespace fcitx {
         if (backspaces == 0 && cps.empty() && !anchorDot) {
             return true;
         }
+        LOTUS_INFO("xtest send: " + std::to_string(backspaces) + " backspaces + unicode keys [" + std::string(utf8) + "]");
         cancelled_.store(false, std::memory_order_release);
         runner_.runAfter(0, [this, backspaces, cps = std::move(cps), intervalMs, anchorDot] { runBurst(backspaces, cps, intervalMs, anchorDot); });
         return true;
     }
+    bool LotusX11Keyboard::consumeEcho(uint32_t code) {
+        std::scoped_lock lock(echoMutex_);
+        const auto       it = std::ranges::find(echo_, code);
+        if (it == echo_.end()) {
+            return false;
+        }
+        echo_.erase(it);
+        return true;
+    }
 
+    void LotusX11Keyboard::tap(xcb_connection_t* conn, xcb_keycode_t keycode, int intervalMs) {
+        {
+            std::scoped_lock lock(echoMutex_);
+            if (echo_.size() > 512) {
+                echo_.clear();
+            }
+            echo_.push_back(keycode);
+        }
+        tapKey(conn, keycode, intervalMs);
+    }
     void LotusX11Keyboard::runBurst(int backspaces, const std::vector<uint32_t>& cps, int intervalMs, bool anchorDot) {
         xcb_connection_t* conn = ensureConnection();
         if (conn == nullptr) {
@@ -253,13 +273,13 @@ namespace fcitx {
             keysyms[0] = kUnicodeKeysymBase | kDotAnchorCodePoint;
             changeKeycode(conn, map, keycode, keysyms);
             xcb_flush(conn);
-            tapKey(conn, keycode, intervalMs);
+            tap(conn, keycode, intervalMs);
             changeKeycode(conn, map, keycode, original);
             xcb_flush(conn);
         }
 
         for (int i = 0; i < backspaces && !stopped(); ++i) {
-            tapKey(conn, *backspaceKey, intervalMs);
+            tap(conn, *backspaceKey, intervalMs);
         }
 
         const std::vector<xcb_keycode_t> spares = spareKeycodes(map, kMaxTextKeycodes);
@@ -277,7 +297,7 @@ namespace fcitx {
                 keysyms[0] = kUnicodeKeysymBase | cps[pos + i];
                 changeKeycode(conn, map, keycode, keysyms);
                 xcb_flush(conn);
-                tapKey(conn, keycode, intervalMs);
+                tap(conn, keycode, intervalMs);
                 changeKeycode(conn, map, keycode, original);
                 xcb_flush(conn);
             }

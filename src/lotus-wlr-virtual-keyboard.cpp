@@ -571,6 +571,7 @@ namespace fcitx {
         if (!ensureDevice()) {
             return false;
         }
+        LOTUS_INFO("wlr send: " + std::to_string(count) + " backspaces + unicode keys [" + std::string(utf8) + "]");
         keymapFdSlot_ = 0;
         injecting_.store(true, std::memory_order_release);
         if (echo_.size() > 512) {

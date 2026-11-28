@@ -22,6 +22,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <deque>
 
 namespace fcitx {
 
@@ -54,6 +55,13 @@ namespace fcitx {
         bool emit(int backspaces, std::string_view utf8, int intervalMs, bool anchorDot);
 
         /**
+         * @brief Matches a key press coming back from the client against the injected ones.
+         * @param code X keycode of the press.
+         * @return True when the press was injected by this backend.
+         */
+        bool consumeEcho(uint32_t code);
+
+        /**
          * @brief Hands a delayed task to the shared runner.
          * @param delayMs Delay in milliseconds.
          * @param task Task to run on the worker thread.
@@ -78,8 +86,11 @@ namespace fcitx {
 
         xcb_connection_t*      ensureConnection();
         void                   runBurst(int backspaces, const std::vector<uint32_t>& cps, int intervalMs, bool anchorDot);
+        void                   tap(xcb_connection_t* conn, xcb_keycode_t keycode, int intervalMs);
 
         std::mutex             connectionMutex_;   ///< Guards the worker connection
+        std::mutex             echoMutex_;         ///< Guards echo_
+        std::deque<uint32_t>   echo_;              ///< Injected keycodes not yet seen by the engine
         XcbConnectionPtr       connection_;        ///< X server connection owned by the runner thread
         std::atomic<bool>      cancelled_{false};  ///< Set by cancelPendingTasks() to cut a burst short
         bool                   probed_    = false; ///< The probe already ran

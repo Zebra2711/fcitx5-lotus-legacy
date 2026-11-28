@@ -99,11 +99,18 @@ namespace fcitx {
     }
 
     bool LotusState::vkUsable() const {
-        return *engine_.config().preferVirtualKeyboard && LotusWlrVirtualKeyboard::instance().available();
+        return *engine_.config().preferVirtualKeyboard && !x11Usable() && LotusWlrVirtualKeyboard::instance().available();
     }
 
     bool LotusState::x11Usable() const {
-        return *engine_.config().preferVirtualKeyboard && getEnv("WAYLAND_DISPLAY").empty() && LotusX11Keyboard::instance().available();
+        if (!*engine_.config().preferVirtualKeyboard) {
+            return false;
+        }
+        // X11 session: every window is X. Wayland: only XWayland windows, on compositors with a virtual keyboard.
+        if (!getEnv("WAYLAND_DISPLAY").empty() && !(ic_.display().starts_with("x11:") && LotusWlrVirtualKeyboard::instance().available())) {
+            return false;
+        }
+        return LotusX11Keyboard::instance().available();
     }
 
     bool LotusState::injectionUsable() const {
@@ -502,12 +509,13 @@ namespace fcitx {
         if (text.empty()) {
             return;
         }
-        const std::string frontend     = getFrontendName(&ic_);
-        const bool        echoFrontend = isEchoFrontend(frontend);
         const std::string addedUtf8    = lotus::utf8::encode(text);
         const int         commitMs     = clampDelay(appRuleSetting_.commitInterval > 0 ? appRuleSetting_.commitInterval : *engine_.config().defaultCommitInterval);
         const uint32_t    preDelay     = computeCommitPreDelay(commitMs);
-        if (!echoFrontend && vkUsable()) {
+        if (injectionUsable()) {
+            lastCommitTime_ = std::chrono::steady_clock::now(); // keeps the following keys on the injected channel
+        }
+        if (vkUsable()) {
             auto& wlr     = LotusWlrVirtualKeyboard::instance();
             auto  emitNow = [&wlr, addedUtf8] { return wlr.emit(0, addedUtf8, true, false); };
             if (preDelay > 0) {
@@ -517,7 +525,7 @@ namespace fcitx {
             if (emitNow()) {
                 return;
             }
-        } else if (!echoFrontend && x11Usable()) {
+        } else if (x11Usable()) {
             auto&      x11 = LotusX11Keyboard::instance();
             const auto interval =
                 static_cast<uint32_t>(clampDelay(appRuleSetting_.backspaceInterval > 0 ? appRuleSetting_.backspaceInterval : *engine_.config().defaultBackspaceInterval));
@@ -558,15 +566,15 @@ namespace fcitx {
         const auto        postDelay = static_cast<uint32_t>(clampDelay(appRuleSetting_.postDelay > 0 ? appRuleSetting_.postDelay : *engine_.config().defaultPostDelay));
 
         uint32_t          preDelay     = computeCommitPreDelay(commitMs);
-        const std::string frontend     = getFrontendName(&ic_);
-        const bool        echoFrontend = isEchoFrontend(frontend);
+        if (injectionUsable()) {
+            lastCommitTime_ = std::chrono::steady_clock::now(); // keeps the following keys on the injected channel
+        }
         const std::string addedUtf8    = lotus::utf8::encode(diffPart.addedPart);
         const bool        x11Backend   = !vkUsable() && x11Usable();
         bool              echoDriven   = false;
         injectionBackend_              = InjectionBackend::None;
 
         if (vkUsable()) {
-            echoDriven = echoFrontend;
             if (!echoDriven) {
                 auto&             wlr     = LotusWlrVirtualKeyboard::instance();
                 auto              emitNow = [&wlr, burstCount, addedUtf8, dotAnchor] { return wlr.emit(burstCount, addedUtf8, true, dotAnchor); };
@@ -585,7 +593,6 @@ namespace fcitx {
                 injectionBackend_ = InjectionBackend::WlrVirtualKeyboard;
             }
         } else if (x11Backend) {
-            echoDriven = echoFrontend;
             if (!echoDriven) {
                 auto&             x11     = LotusX11Keyboard::instance();
                 auto              emitNow = [&x11, burstCount, addedUtf8, interval, dotAnchor] { return x11.emit(burstCount, addedUtf8, static_cast<int>(interval), dotAnchor); };
@@ -822,11 +829,7 @@ namespace fcitx {
             } else {
                 bool wasAutoCapitalized = (currentSym != keyEvent.rawKey().sym());
                 if (!diffPart.addedPart.empty() && (keyText != diffPart.addedPart || wasAutoCapitalized || deliverDirectly)) {
-                    if (deliverDirectly) {
-                        commitOrInjectText(diffPart.addedPart);
-                    } else {
-                        lotus::fcitx_text::commit(&ic_, diffPart.addedPart, lastCommitTime_);
-                    }
+                    commitOrInjectText(diffPart.addedPart);
                     keyEvent.filterAndAccept();
                 } else {
                     keyEvent.forward();
@@ -1134,18 +1137,16 @@ namespace fcitx {
     bool LotusState::handleKeyEventGuards(KeyEvent& keyEvent) {
         if (!lotusEngine_)
             return true;
-        // Only the wlroots backend leaves echoes that have to be matched by keycode and forwarded. Xtest keys come
-        // back through the XIM/dbus frontend like uinput keys and are counted by handleUInputKeyPress.
-        if (injectionBackend_ != InjectionBackend::X11Test) {
-            auto& vk = LotusWlrVirtualKeyboard::instance();
-            if (vk.injecting()) {
-                keyEvent.filterAndAccept();
-                return true;
-            }
-            if (vk.consumeEcho(static_cast<uint32_t>(keyEvent.rawKey().code()), static_cast<uint32_t>(keyEvent.time()))) {
-                keyEvent.forward();
-                return true;
-            }
+        // Injected keys come back through the frontend: pass them to the client untouched.
+        const auto code = static_cast<uint32_t>(keyEvent.rawKey().code());
+        auto&      vk   = LotusWlrVirtualKeyboard::instance();
+        if ((!keyEvent.isRelease() && LotusX11Keyboard::instance().consumeEcho(code)) || vk.consumeEcho(code, static_cast<uint32_t>(keyEvent.time()))) {
+            keyEvent.forward();
+            return true;
+        }
+        if (vk.injecting()) {
+            keyEvent.filterAndAccept();
+            return true;
         }
         if (currentMode() == LotusMode::Preedit) {
             if (keyEvent.rawKey().check(FcitxKey_Shift_L) || keyEvent.rawKey().check(FcitxKey_Shift_R))
