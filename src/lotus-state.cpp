@@ -415,7 +415,6 @@ namespace fcitx {
     }
 
     void LotusState::finishReplacementNow() {
-        ++replacementToken_;
         appendCommit(pendingCommitString_);
         pendingCommitString_.clear();
         deferCommits_          = getFrontendName(&ic_) == "dbus";
@@ -431,13 +430,6 @@ namespace fcitx {
         }
     }
 
-    void LotusState::finishScheduledReplacement(uint64_t token) {
-        if (token != replacementToken_ || !g_isDeleting.load(std::memory_order_acquire)) {
-            return;
-        }
-        finishReplacementNow();
-    }
-
     bool LotusState::handleUInputKeyPress(KeyEvent& event, KeySym currentSym) {
         if (!g_isDeleting.load(std::memory_order_acquire)) {
             return false;
@@ -451,28 +443,6 @@ namespace fcitx {
             }
             // Re-arm the deadline so a slow burst is never abandoned.
             replacementDeadlineMs_ = nowMs() + replacementEchoGrace_;
-            // Injected backend: the last echoed backspace is the trigger, commit on it.
-            const bool injectedEcho = echoTriggerPending_ && isBackspace(currentSym);
-            if (injectedEcho && currentBackspaceCount_ >= expectedBackspaces_) {
-                echoTriggerPending_ = false;
-                // Let the app finish the backspaces and the focus bounce before
-                // commit. Consume the echoed trigger now and let the backend
-                // worker wait the post-delay, so the fcitx main thread keeps
-                // processing key presses while it elapses.
-                const int postMs = clampDelay(appRuleSetting_.postDelay > 0 ? appRuleSetting_.postDelay : *engine_.config().defaultPostDelay);
-                event.filterAndAccept();
-                const uint64_t token  = replacementToken_;
-                auto           icRef  = ic_.watch();
-                LotusEngine*   engine = &engine_;
-                scheduleAfterInjection(postMs, [engine, icRef, token] {
-                    engine->scheduleOnMainThread([engine, icRef, token] {
-                        if (auto* state = engine->stateFor(icRef.get())) {
-                            state->finishScheduledReplacement(token);
-                        }
-                    });
-                });
-                return true;
-            }
             return false; // Allow intermediate backspaces to reach the app to clear the old text.
         }
         // The anchor closes the burst even if echoes are lost.
@@ -509,15 +479,15 @@ namespace fcitx {
         if (text.empty()) {
             return;
         }
-        const std::string addedUtf8    = lotus::utf8::encode(text);
-        const int         commitMs     = clampDelay(appRuleSetting_.commitInterval > 0 ? appRuleSetting_.commitInterval : *engine_.config().defaultCommitInterval);
-        const uint32_t    preDelay     = computeCommitPreDelay(commitMs);
+        const std::string addedUtf8 = lotus::utf8::encode(text);
+        const int         commitMs  = clampDelay(appRuleSetting_.commitInterval > 0 ? appRuleSetting_.commitInterval : *engine_.config().defaultCommitInterval);
+        const uint32_t    preDelay  = computeCommitPreDelay(commitMs);
         if (injectionUsable()) {
             lastCommitTime_ = std::chrono::steady_clock::now(); // keeps the following keys on the injected channel
         }
         if (vkUsable()) {
             auto& wlr     = LotusWlrVirtualKeyboard::instance();
-            auto  emitNow = [&wlr, addedUtf8] { return wlr.emit(0, addedUtf8, true, false); };
+            auto  emitNow = [&wlr, addedUtf8] { return wlr.emit(0, addedUtf8); };
             if (preDelay > 0) {
                 wlr.runAfter(static_cast<int>(preDelay), emitNow);
                 return;
@@ -542,8 +512,6 @@ namespace fcitx {
     }
     void LotusState::performReplacement(DiffPart diffPart) {
         LOTUS_INFO("Perform replacement: " + lotus::utf8::encode(diffPart.deletedPart) + " -> " + lotus::utf8::encode(diffPart.addedPart)); //NOLINT
-        echoTriggerPending_ = false;
-        ++replacementToken_;
         // WA for libreoffice (issue #162)
         // force use deleteSurroundingText func
         if (isLibreoffice_) {
@@ -563,53 +531,42 @@ namespace fcitx {
         const int    commitMs = clampDelay(appRuleSetting_.commitInterval > 0 ? appRuleSetting_.commitInterval : *engine_.config().defaultCommitInterval);
         const auto   interval =
             static_cast<uint32_t>(clampDelay(appRuleSetting_.backspaceInterval > 0 ? appRuleSetting_.backspaceInterval : *engine_.config().defaultBackspaceInterval));
-        const auto        postDelay = static_cast<uint32_t>(clampDelay(appRuleSetting_.postDelay > 0 ? appRuleSetting_.postDelay : *engine_.config().defaultPostDelay));
+        const auto postDelay = static_cast<uint32_t>(clampDelay(appRuleSetting_.postDelay > 0 ? appRuleSetting_.postDelay : *engine_.config().defaultPostDelay));
 
-        uint32_t          preDelay     = computeCommitPreDelay(commitMs);
+        uint32_t   preDelay = computeCommitPreDelay(commitMs);
         if (injectionUsable()) {
             lastCommitTime_ = std::chrono::steady_clock::now(); // keeps the following keys on the injected channel
         }
-        const std::string addedUtf8    = lotus::utf8::encode(diffPart.addedPart);
-        const bool        x11Backend   = !vkUsable() && x11Usable();
-        bool              echoDriven   = false;
-        injectionBackend_              = InjectionBackend::None;
+        const std::string addedUtf8 = lotus::utf8::encode(diffPart.addedPart);
 
         if (vkUsable()) {
-            if (!echoDriven) {
-                auto&             wlr     = LotusWlrVirtualKeyboard::instance();
-                auto              emitNow = [&wlr, burstCount, addedUtf8, dotAnchor] { return wlr.emit(burstCount, addedUtf8, true, dotAnchor); };
-                const std::string wlrLog  = "wlr-virtual-keyboard: sent " + std::to_string(burstCount) + " backspaces + keys for [" + addedUtf8 + "]";
-                if (preDelay > 0) {
-                    wlr.runAfter(static_cast<int>(preDelay), emitNow);
-                    LOTUS_INFO(wlrLog);
-                    return;
-                }
-                if (emitNow()) {
-                    LOTUS_INFO(wlrLog);
-                    return;
-                }
-                LOTUS_WARN("wlr-virtual-keyboard emit failed, fallback use uinput");
-            } else {
-                injectionBackend_ = InjectionBackend::WlrVirtualKeyboard;
+            auto&             wlr     = LotusWlrVirtualKeyboard::instance();
+            auto              emitNow = [&wlr, burstCount, addedUtf8, dotAnchor] { return wlr.emit(burstCount, addedUtf8, dotAnchor); };
+            const std::string wlrLog  = "wlr-virtual-keyboard: sent " + std::to_string(burstCount) + " backspaces + keys for [" + addedUtf8 + "]";
+            if (preDelay > 0) {
+                wlr.runAfter(static_cast<int>(preDelay), emitNow);
+                LOTUS_INFO(wlrLog);
+                return;
             }
-        } else if (x11Backend) {
-            if (!echoDriven) {
-                auto&             x11     = LotusX11Keyboard::instance();
-                auto              emitNow = [&x11, burstCount, addedUtf8, interval, dotAnchor] { return x11.emit(burstCount, addedUtf8, static_cast<int>(interval), dotAnchor); };
-                const std::string x11Log  = "x11-keyboard: sent " + std::to_string(burstCount) + " backspaces + keys for [" + addedUtf8 + "]";
-                if (preDelay > 0) {
-                    x11.runAfter(static_cast<int>(preDelay), emitNow);
-                    LOTUS_INFO(x11Log);
-                    return;
-                }
-                if (emitNow()) {
-                    LOTUS_INFO(x11Log);
-                    return;
-                }
-                LOTUS_WARN("x11-keyboard emit failed, fallback use uinput");
-            } else {
-                injectionBackend_ = InjectionBackend::X11Test;
+            if (emitNow()) {
+                LOTUS_INFO(wlrLog);
+                return;
             }
+            LOTUS_WARN("wlr-virtual-keyboard emit failed, fallback use uinput");
+        } else if (x11Usable()) {
+            auto&             x11     = LotusX11Keyboard::instance();
+            auto              emitNow = [&x11, burstCount, addedUtf8, interval, dotAnchor] { return x11.emit(burstCount, addedUtf8, static_cast<int>(interval), dotAnchor); };
+            const std::string x11Log  = "x11-keyboard: sent " + std::to_string(burstCount) + " backspaces + keys for [" + addedUtf8 + "]";
+            if (preDelay > 0) {
+                x11.runAfter(static_cast<int>(preDelay), emitNow);
+                LOTUS_INFO(x11Log);
+                return;
+            }
+            if (emitNow()) {
+                LOTUS_INFO(x11Log);
+                return;
+            }
+            LOTUS_WARN("x11-keyboard emit failed, fallback use uinput");
         }
 
         if (dotAnchor) {
@@ -619,8 +576,7 @@ namespace fcitx {
 
         currentBackspaceCount_ = 0;
         pendingCommitString_   = diffPart.addedPart;
-        // Echo-driven backends: the extra last backspace is the trigger, it is swallowed and commits.
-        expectedBackspaces_ = echoDriven ? deleteCount + 1U : deleteCount;
+        expectedBackspaces_    = deleteCount;
         g_isDeleting.store(true, std::memory_order_release);
 
         const int64_t injectMs = static_cast<int64_t>(expectedBackspaces_) * static_cast<int64_t>(interval);
@@ -628,55 +584,8 @@ namespace fcitx {
         replacementEchoGrace_  = static_cast<int64_t>(interval) + static_cast<int64_t>(postDelay) + kReplacementAckSlackMs;
         burstIntervalMs_       = interval;
 
-        if (injectionBackend_ != InjectionBackend::None) {
-            echoTriggerPending_ = true;
-            if (preDelay > 0) {
-                // The previous commit may still be in flight over dbus: wait before the backspaces.
-                const uint64_t token  = replacementToken_;
-                auto           icRef  = ic_.watch();
-                LotusEngine*   engine = &engine_;
-                const size_t   count  = expectedBackspaces_;
-                scheduleAfterInjection(static_cast<int>(preDelay), [engine, icRef, token, count] {
-                    engine->scheduleOnMainThread([engine, icRef, token, count] {
-                        auto* state = engine->stateFor(icRef.get());
-                        if (state == nullptr || token != state->replacementToken_ || !g_isDeleting.load(std::memory_order_acquire)) {
-                            return;
-                        }
-                        if (!state->injectEchoBurst(count)) {
-                            state->echoTriggerPending_ = false;
-                            state->finishReplacementNow();
-                        }
-                    });
-                });
-                return;
-            }
-            if (injectEchoBurst(expectedBackspaces_)) {
-                return;
-            }
-            LOTUS_WARN("injected burst failed, fallback use uinput");
-            echoTriggerPending_ = false;
-            injectionBackend_   = InjectionBackend::None;
-            expectedBackspaces_ = deleteCount;
-        }
         sendBackspaceUinput(expectedBackspaces_, preDelay, interval, postDelay);
         LOTUS_INFO("Send " + std::to_string(expectedBackspaces_) + " backspaces");
-    }
-
-    bool LotusState::injectEchoBurst(size_t count) {
-        switch (injectionBackend_) {
-            case InjectionBackend::WlrVirtualKeyboard: return LotusWlrVirtualKeyboard::instance().emit(static_cast<int>(count), "", false);
-            case InjectionBackend::X11Test: return LotusX11Keyboard::instance().emit(static_cast<int>(count), "", static_cast<int>(burstIntervalMs_), false);
-            case InjectionBackend::None: break;
-        }
-        return false;
-    }
-
-    void LotusState::scheduleAfterInjection(int delayMs, std::function<void()> task) {
-        if (injectionBackend_ == InjectionBackend::X11Test) {
-            LotusX11Keyboard::instance().runAfter(delayMs, std::move(task));
-        } else {
-            LotusWlrVirtualKeyboard::instance().runAfter(delayMs, std::move(task));
-        }
     }
 
     bool LotusState::checkForwardSpecialKey(KeyEvent& keyEvent, KeySym& currentSym) {
@@ -870,11 +779,7 @@ namespace fcitx {
             if (!diffPart.addedPart.empty()) {
                 oldPreBuffer_ = preeditStr;
                 if (wasAutoCapitalized || deliverDirectly || diffPart.addedPart != keyText) {
-                    if (deliverDirectly) {
-                        commitOrInjectText(diffPart.addedPart);
-                    } else {
-                        lotus::fcitx_text::commit(&ic_, diffPart.addedPart, lastCommitTime_);
-                    }
+                    commitOrInjectText(diffPart.addedPart);
                     keyEvent.filterAndAccept();
                     isCommit = true;
                 }

@@ -494,10 +494,8 @@ namespace fcitx {
         static_cast<LotusWlrVirtualKeyboard*>(data)->storeCompositorKeymap(format, fd, size);
     }
 
-    void LotusWlrVirtualKeyboard::tap(uint32_t evdevKey, bool track) {
-        if (track) {
-            echo_.emplace_back(evdevKey + 8U, time_);
-        }
+    void LotusWlrVirtualKeyboard::tap(uint32_t evdevKey) {
+        echo_.emplace_back(evdevKey + 8U, time_);
         zwp_virtual_keyboard_v1_key(keyboard_.get(), time_++, evdevKey, WL_KEYBOARD_KEY_STATE_PRESSED);
         zwp_virtual_keyboard_v1_key(keyboard_.get(), time_++, evdevKey, WL_KEYBOARD_KEY_STATE_RELEASED);
     }
@@ -543,11 +541,11 @@ namespace fcitx {
         return false;
     }
 
-    bool LotusWlrVirtualKeyboard::emit(int backspaces, std::string_view utf8, bool trackEcho, bool anchorDot) {
-        return emitImpl(backspaces, utf8, trackEcho, anchorDot);
+    bool LotusWlrVirtualKeyboard::emit(int backspaces, std::string_view utf8, bool anchorDot) {
+        return emitImpl(backspaces, utf8, anchorDot);
     }
 
-    bool LotusWlrVirtualKeyboard::emitImpl(int count, std::string_view utf8, bool trackEcho, bool anchorDot) {
+    bool LotusWlrVirtualKeyboard::emitImpl(int count, std::string_view utf8, bool anchorDot) {
         count = std::max(count, 0);
         std::vector<uint32_t> cps;
         if (!utf8.empty()) {
@@ -582,7 +580,7 @@ namespace fcitx {
             const std::array<uint32_t, 1> anchor{kDotAnchorCodePoint};
             ok = uploadKeymap(anchor.data(), anchor.size());
             if (ok) {
-                tap(kTextKeys[0], trackEcho);
+                tap(kTextKeys[0]);
                 wl_display_roundtrip(display_.get());
             }
         }
@@ -591,11 +589,11 @@ namespace fcitx {
         // single batch. Only the final drain needs a roundtrip.
         const auto moveKeys = [&] {
             if (anchored) {
-                tap(kTextKeys[0], trackEcho);
+                tap(kTextKeys[0]);
                 wl_display_roundtrip(display_.get());
             }
             for (int i = 0; i < count; ++i) {
-                tap(KEY_BACKSPACE, trackEcho);
+                tap(KEY_BACKSPACE);
             }
         };
         size_t pos = 0;
@@ -626,7 +624,7 @@ namespace fcitx {
                     first = false;
                 }
                 for (size_t i = (anchored && pos == 0) ? 1 : 0; i < n; ++i) {
-                    tap(kTextKeys[i], trackEcho); // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
+                    tap(kTextKeys[i]); // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
                 }
                 pos += n;
             }

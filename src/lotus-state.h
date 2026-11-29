@@ -100,12 +100,6 @@ namespace fcitx {
         void finishOverdueReplacement();
 
         /**
-         * @brief Finishes a replacement scheduled after the virtual keyboard post-delay.
-         * @param token Replacement generation captured when the task was queued.
-         */
-        void finishScheduledReplacement(uint64_t token);
-
-        /**
          * @brief Commits the current buffer.
          */
         void commitBuffer();
@@ -126,11 +120,6 @@ namespace fcitx {
 
       private:
         /// @brief Keyboard backend that delivers the in-flight replacement burst.
-        enum class InjectionBackend : std::uint8_t {
-            None,               ///< No injected burst; the uinput server drives it
-            WlrVirtualKeyboard, ///< zwp_virtual_keyboard_v1 on a wlroots compositor
-            X11Test,            ///< Xtest on an X11 session
-        };
 
         LotusEngine&                          engine_; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
         InputContext&                         ic_;     // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
@@ -140,7 +129,6 @@ namespace fcitx {
         size_t                                expectedBackspaces_    = 0;
         size_t                                currentBackspaceCount_ = 0;
         bool                                  echoTriggerPending_    = false;                  ///< the injected burst commits on its last echo
-        InjectionBackend                      injectionBackend_      = InjectionBackend::None; ///< backend delivering the in-flight burst
         std::u32string                        pendingCommitString_;
         std::u32string                        commitBatch_;                   ///< Text of the replacement batch, sent as one commitString
         std::unique_ptr<EventSourceTime>      deferredCommitTimer_;           ///< Pending dbus commit timer
@@ -167,7 +155,6 @@ namespace fcitx {
         bool                                  isLibreoffice_         = false;
         int64_t                               replacementDeadlineMs_ = 0; ///< ms by which every injected backspace must be echoed (0 = no replacement in flight)
         int64_t                               replacementEchoGrace_  = 0; ///< deadline grace re-armed on each echo
-        uint64_t                              replacementToken_      = 0; ///< invalidates a queued virtual-keyboard completion
         std::chrono::steady_clock::time_point lastCommitTime_;
 
         /**
@@ -243,20 +230,6 @@ namespace fcitx {
          * @brief Re-arms the echo deadline of the in-flight burst after a focus bounce.
          */
         void rearmReplacementDeadline();
-
-        /**
-         * @brief Emits the echo-driven burst through the backend that was selected for it.
-         * @param count Number of BackSpace events.
-         * @return True when the backend accepted the burst.
-         */
-        bool injectEchoBurst(size_t count);
-
-        /**
-         * @brief Runs a task after the delay on the worker of the selected backend.
-         * @param delayMs Delay in milliseconds.
-         * @param task Task to run on that worker thread.
-         */
-        void scheduleAfterInjection(int delayMs, std::function<void()> task);
 
         /**
          * @brief Handles the pre-dispatch guards of a key event (engine presence, shift in

@@ -132,7 +132,7 @@ namespace fcitx {
       public:
         static LotusWlrVirtualKeyboard& instance();
 
-        bool                            emit(int backspaces, std::string_view utf8, bool trackEcho = true, bool anchorDot = false);
+        bool                            emit(int backspaces, std::string_view utf8, bool anchorDot = false);
         [[nodiscard]] bool              injecting() const {
             return injecting_.load(std::memory_order_acquire);
         }
@@ -197,9 +197,9 @@ namespace fcitx {
         void                                      watchCompositorKeymap();
         void                                      storeCompositorKeymap(uint32_t format, int fd, uint32_t size);
         static void                               compositorKeymap(void* data, wl_keyboard* keyboard, uint32_t format, int32_t fd, uint32_t size);
-        void                                      tap(uint32_t evdevKey, bool track);
+        void                                      tap(uint32_t evdevKey);
         void                                      syncModifiers(bool flush = true);
-        bool                                      emitImpl(int count, std::string_view utf8, bool trackEcho, bool anchorDot);
+        bool                                      emitImpl(int count, std::string_view utf8, bool anchorDot);
         void                                      disconnect();
 
         WlDisplayPtr                              display_;          ///< Display opened on the first probe
