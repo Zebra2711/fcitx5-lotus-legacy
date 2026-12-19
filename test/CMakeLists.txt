@@ -12,6 +12,7 @@ target_link_libraries(lotus_test_core PUBLIC
     Fcitx5::Config
     Fcitx5::Module::Emoji
     Lotus::Engine
+    Unikey::Core
     PkgConfig::LIBNOTIFY
     PkgConfig::DBUS
     PkgConfig::XCB

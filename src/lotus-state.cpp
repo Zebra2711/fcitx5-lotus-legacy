@@ -18,6 +18,7 @@
 
 #include "emoji.h"
 #include "input_method.h"
+#include "key_processor.h"
 #include "utf8.h"
 
 #include <cstddef>
@@ -63,18 +64,22 @@ namespace fcitx {
     }
 
     void LotusState::setEngine() {
-        lotusEngine_ = nullptr;
+        lotusEngine_.reset();
 
+        lotus::InputMethod inputMethod;
+        bool                  spellCheckWithDicts = true;
         if (engine_.config().inputMethod.value() == lotus::InputMethodId::Custom) {
             std::unordered_map<std::string, std::string> definition;
             for (const auto& keymap : *engine_.customKeymap().customKeymap) {
                 definition.emplace(*keymap.key, *keymap.value);
             }
             // Go's NewCustomEngine parsed the custom definition and left spell checking off.
-            lotusEngine_ = std::make_shared<lotus::KeyProcessor>(lotus::parseInputMethod(definition), false);
+            inputMethod          = lotus::parseInputMethod(definition);
+            spellCheckWithDicts  = false;
         } else {
-            lotusEngine_ = std::make_shared<lotus::KeyProcessor>(lotus::cachedInputMethod(engine_.config().inputMethod.value()), true);
+            inputMethod = lotus::cachedInputMethod(engine_.config().inputMethod.value());
         }
+        lotusEngine_ = makeLotusInputBackend(engine_, std::move(inputMethod), spellCheckWithDicts);
         lotusEngine_->setMacroTable(engine_.macroTable());
         lotusEngine_->setDictionary(engine_.dictionary());
         setOption();

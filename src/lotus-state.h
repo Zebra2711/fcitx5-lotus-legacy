@@ -16,7 +16,7 @@
 #define _FCITX5_LOTUS_STATE_H_
 
 #include "emoji-entry.h"
-#include "key_processor.h"
+#include "lotus-input-backend.hpp"
 #include "lotus-key-buffer.h"
 #include "common-protocol.h"
 #include "lotus-utils.h"
@@ -160,7 +160,7 @@ namespace fcitx {
 
         LotusEngine&                          engine_; // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
         InputContext&                         ic_;     // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
-        std::shared_ptr<lotus::KeyProcessor>  lotusEngine_;
+        std::unique_ptr<LotusInputBackend>     lotusEngine_;
         std::u32string                        oldPreBuffer_;
         bool                                  hasHistory_            = false;
         size_t                                expectedBackspaces_    = 0;

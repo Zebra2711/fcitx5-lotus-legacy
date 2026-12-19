@@ -18,6 +18,7 @@ target_link_libraries(lotus_core_objects PRIVATE
     Fcitx5::Config
     Fcitx5::Module::Emoji
     Lotus::Engine
+    Unikey::Core
     PkgConfig::LIBNOTIFY
     PkgConfig::DBUS
     PkgConfig::XCB
@@ -112,6 +113,7 @@ target_link_libraries(lotus
         Fcitx5::Config
         Fcitx5::Module::Emoji
         Lotus::Engine
+        Unikey::Core
         PkgConfig::LIBNOTIFY
         PkgConfig::DBUS
         PkgConfig::XCB

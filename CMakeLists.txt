@@ -18,6 +18,7 @@ set(fcitx_lotus_core_sources
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lotus-mode.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lotus-mode-menu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lotus-state.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/lotus-input-backend.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lotus-candidates.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lotus-utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lotus-monitor.cpp
@@ -106,6 +107,7 @@ set(LOTUS_SETFACL_EXECUTABLE "/usr/bin/setfacl" CACHE FILEPATH
 add_subdirectory(common)
 add_subdirectory(po)
 add_subdirectory(lotus)
+add_subdirectory(unikey)
 add_subdirectory(src)
 add_subdirectory(data)
 if(BUILD_UINPUT)

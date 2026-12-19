@@ -94,6 +94,23 @@ SettingsPage {
                 spacing: Style.spacingXXS
 
                 SettingRow {
+                    title: Backend.optionTitle("InputEngine")
+                    showSeparator: true
+                    tooltipText: I18n.tr("Vietnamese engine implementation: Lotus is the built-in engine, Unikey uses the classic Unikey engine.")
+
+                    DDropdown {
+                        compactMode: true
+                        dropdownWidth: 210
+                        options: root.enumLabels("InputEngine")
+                        optionValues: root.enumValues("InputEngine")
+                        Binding on currentValue {
+                            value: root.strVal("InputEngine", String(Backend.optionDefault("InputEngine")))
+                        }
+                        onValueChanged: val => Backend.setValue("InputEngine", val)
+                    }
+                }
+
+                SettingRow {
                     title: Backend.optionTitle("InputMethod")
                     showSeparator: true
 

@@ -79,6 +79,16 @@ namespace fcitx {
     FCITX_CONFIG_ENUM_NAME_WITH_I18N(InterfaceLanguage, N_("English"), N_("Vietnamese"));
 
     /**
+     * @brief Vietnamese input engine implementation.
+     */
+    enum class InputEngine : std::uint8_t {
+        Lotus,
+        Unikey,
+    };
+
+    FCITX_CONFIG_ENUM_NAME_WITH_I18N(InputEngine, N_("Lotus"), N_("Unikey"));
+
+    /**
      * @brief Returns the LANGUAGE value that selects the given interface language.
      * @param language Interface language option value.
      * @return "vi_VN" for Vietnamese, "en_US" for English.
@@ -194,6 +204,7 @@ namespace fcitx {
 
         OptionWithAnnotation<LotusMode, LotusModeI18NAnnotation>   mode{this, "Mode", _("Mode"), LotusMode::Preedit};
         OptionWithAnnotation<InputMethodId, InputMethodAnnotation> inputMethod{this, "InputMethod", _("Input Method"), InputMethodId::Telex};
+        OptionWithAnnotation<InputEngine, InputEngineI18NAnnotation> inputEngine{this, "InputEngine", _("Input Engine"), InputEngine::Lotus};
         OptionWithAnnotation<Charset, EnumAnnotation> outputCharset{this, "OutputCharset", _("Output Charset"), Charset::Unicode}; KeyListOption modeMenuKey{
             this, "ModeMenuKey", _("Mode Menu Hotkey"), {Key("grave")}, KeyListConstrain({KeyConstrainFlag::AllowModifierLess, KeyConstrainFlag::AllowModifierOnly})};
         KeyListOption cycleModeKey{this, "CycleModeKey", _("Cycle Mode Hotkey"), {}, KeyListConstrain({KeyConstrainFlag::AllowModifierLess, KeyConstrainFlag::AllowModifierOnly})};
