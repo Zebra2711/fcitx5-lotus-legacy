@@ -163,6 +163,7 @@ namespace fcitx {
     LotusEngine::LotusEngine(Instance* instance) :
         instance_(*instance), kbSender_(buildSocketPath("kbSocket")), factory_([this](InputContext& ic) { return new LotusState(this, &ic); }) { //NOLINT
         windowFocusTracker_ = std::make_unique<WindowFocusTracker>([this] { appRuleDispatcher_.schedule([this] { refreshFocusedAppRule(); }); });
+        hasWaylandDisplay_ = !getEnv("WAYLAND_DISPLAY").empty();
         std::string desktop = getEnv("XDG_CURRENT_DESKTOP");
         isGnome_            = (!desktop.empty()) && desktop.find("GNOME") != std::string::npos;
         if (*config_.preferVirtualKeyboard) {
@@ -1183,7 +1184,7 @@ namespace fcitx {
         }
         std::string programName = resolveProgramName(ic->program(), {});
         if (programName.empty()) {
-            if (getEnv("WAYLAND_DISPLAY").empty()) {
+            if (!hasWaylandDisplay_) {
                 programName = activeWindowProgram();
             } else if (const auto focused = windowFocusTracker_->focusedProgram()) {
                 programName = *focused;
@@ -1236,7 +1237,7 @@ namespace fcitx {
         if (preferInjection && LotusWlrVirtualKeyboard::instance().available()) {
             return false;
         }
-        if (preferInjection && getEnv("WAYLAND_DISPLAY").empty() && LotusX11Keyboard::instance().available()) {
+        if (preferInjection && !hasWaylandDisplay_ && LotusX11Keyboard::instance().available()) {
             return false;
         }
         return true;
@@ -1253,7 +1254,7 @@ namespace fcitx {
             return;
         }
         teardownMouseWatcher();
-        const bool x11Available = *config_.preferVirtualKeyboard && getEnv("WAYLAND_DISPLAY").empty() && LotusX11Keyboard::instance().available();
+        const bool x11Available = *config_.preferVirtualKeyboard && !hasWaylandDisplay_ && LotusX11Keyboard::instance().available();
         if (!x11Available) {
             teardownX11MouseWatcher();
             return;

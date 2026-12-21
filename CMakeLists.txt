@@ -69,6 +69,9 @@ if (Fcitx5Utils_VERSION VERSION_GREATER_EQUAL "5.1.13")
 else()
     message(STATUS "Fcitx5 version ${Fcitx5Utils_VERSION} detected: Using legacy API")
 endif()
+if (Fcitx5Utils_VERSION VERSION_GREATER_EQUAL "5.1.22")
+    add_definitions(-DLOTUS_HAVE_XKB_STATE_MASK)
+endif()
 fcitx5_add_i18n_definition()
 
 file(GLOB LOTUS_TINYGETTEXT_SOURCES CONFIGURE_DEPENDS

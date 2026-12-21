@@ -10,7 +10,6 @@
 #include "case_map.h"
 #include "dfa_engine.h"
 #include "dictionary.h"
-#include "encoder.h"
 #include "input_method.h"
 #include "inputproc.h"
 #include "key_processor.h"
@@ -58,6 +57,83 @@ namespace fcitx {
                 ++index;
             }
             return out;
+        }
+
+        char32_t sanitizeCodePoint(char32_t codePoint) noexcept {
+            if (codePoint > 0x10FFFFU || (codePoint >= 0xD800U && codePoint <= 0xDFFFU)) {
+                return lotus::utf8::kReplacement;
+            }
+            return codePoint;
+        }
+
+        void appendDecodedUtf8(std::u32string& out, std::string_view bytes) {
+            std::size_t i = 0;
+            while (i < bytes.size()) {
+                const auto first = static_cast<unsigned char>(bytes[i]);
+                if (first < 0x80U) {
+                    out.push_back(static_cast<char32_t>(first));
+                    ++i;
+                    continue;
+                }
+                std::size_t need = 0;
+                char32_t value = 0;
+                if ((first & 0xE0U) == 0xC0U) {
+                    need  = 2;
+                    value = first & 0x1FU;
+                } else if ((first & 0xF0U) == 0xE0U) {
+                    need  = 3;
+                    value = first & 0x0FU;
+                } else if ((first & 0xF8U) == 0xF0U) {
+                    need  = 4;
+                    value = first & 0x07U;
+                } else {
+                    out.push_back(lotus::utf8::kReplacement);
+                    ++i;
+                    continue;
+                }
+                if (i + need > bytes.size()) {
+                    out.push_back(lotus::utf8::kReplacement);
+                    break;
+                }
+                bool valid = true;
+                for (std::size_t k = 1; k < need; ++k) {
+                    const auto next = static_cast<unsigned char>(bytes[i + k]);
+                    if ((next & 0xC0U) != 0x80U) {
+                        valid = false;
+                        break;
+                    }
+                    value = (value << 6U) | (next & 0x3FU);
+                }
+                if (!valid) {
+                    out.push_back(lotus::utf8::kReplacement);
+                    ++i;
+                    continue;
+                }
+                out.push_back(value);
+                i += need;
+            }
+        }
+
+        void encodeCodepoints(std::u32string& destination, const char32_t* text, std::size_t count, lotus::Charset charset) {
+            destination.clear();
+            if (text == nullptr || count == 0U) {
+                return;
+            }
+            if (charset == lotus::Charset::Unicode) {
+                for (std::size_t i = 0; i < count; ++i) {
+                    destination.push_back(sanitizeCodePoint(text[i]));
+                }
+                return;
+            }
+            const auto& table = lotus::data::kCharsetTables.at(static_cast<std::size_t>(charset));
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto found = table.find(text[i]);
+                if (found == table.end()) {
+                    destination.push_back(sanitizeCodePoint(text[i]));
+                } else {
+                    appendDecodedUtf8(destination, found->second);
+                }
+            }
         }
 
         std::u32string expandMacroText(std::u32string_view trigger, std::u32string_view macroText, const lotus::Options& options) {
@@ -339,79 +415,7 @@ namespace fcitx {
             }
 
             void encodeTo(std::u32string& destination, const char32_t* text, std::size_t count) const {
-                destination.clear();
-                if (text == nullptr || count == 0U) {
-                    return;
-                }
-                const auto sanitize = [](char32_t codePoint) -> char32_t {
-                    if (codePoint > 0x10FFFFU || (codePoint >= 0xD800U && codePoint <= 0xDFFFU)) {
-                        return lotus::utf8::kReplacement;
-                    }
-                    return codePoint;
-                };
-                if (options_.outputCharset == lotus::Charset::Unicode) {
-                    for (std::size_t i = 0; i < count; ++i) {
-                        destination.push_back(sanitize(text[i]));
-                    }
-                    return;
-                }
-                const auto& table = lotus::data::kCharsetTables.at(static_cast<std::size_t>(options_.outputCharset));
-                for (std::size_t i = 0; i < count; ++i) {
-                    const auto found = table.find(text[i]);
-                    if (found == table.end()) {
-                        destination.push_back(sanitize(text[i]));
-                    } else {
-                        appendDecodedUtf8(destination, found->second);
-                    }
-                }
-            }
-
-            static void appendDecodedUtf8(std::u32string& out, std::string_view bytes) {
-                std::size_t i = 0;
-                while (i < bytes.size()) {
-                    const auto first = static_cast<unsigned char>(bytes[i]);
-                    if (first < 0x80U) {
-                        out.push_back(static_cast<char32_t>(first));
-                        ++i;
-                        continue;
-                    }
-                    std::size_t need = 0;
-                    char32_t value = 0;
-                    if ((first & 0xE0U) == 0xC0U) {
-                        need  = 2;
-                        value = first & 0x1FU;
-                    } else if ((first & 0xF0U) == 0xE0U) {
-                        need  = 3;
-                        value = first & 0x0FU;
-                    } else if ((first & 0xF8U) == 0xF0U) {
-                        need  = 4;
-                        value = first & 0x07U;
-                    } else {
-                        out.push_back(lotus::utf8::kReplacement);
-                        ++i;
-                        continue;
-                    }
-                    if (i + need > bytes.size()) {
-                        out.push_back(lotus::utf8::kReplacement);
-                        break;
-                    }
-                    bool valid = true;
-                    for (std::size_t k = 1; k < need; ++k) {
-                        const auto next = static_cast<unsigned char>(bytes[i + k]);
-                        if ((next & 0xC0U) != 0x80U) {
-                            valid = false;
-                            break;
-                        }
-                        value = (value << 6U) | (next & 0x3FU);
-                    }
-                    if (!valid) {
-                        out.push_back(lotus::utf8::kReplacement);
-                        ++i;
-                        continue;
-                    }
-                    out.push_back(value);
-                    i += need;
-                }
+                encodeCodepoints(destination, text, count, options_.outputCharset);
             }
 
             const LotusEngine&                       owner_;
@@ -486,6 +490,7 @@ namespace fcitx {
                 context_ = std::make_unique<UnikeyInputContext>(method_.get());
                 rawPreedit_.reserve(kReserveCodepoints);
                 encodedPreedit_.reserve(kReserveCodepoints);
+                lowerBuffer_.reserve(kReserveCodepoints);
                 commit_.reserve(kReserveCodepoints);
             }
 
@@ -584,14 +589,20 @@ namespace fcitx {
 
                 // A word present in the custom dictionary must not be restored by Unikey's
                 // spell checker at the word break.
-                if (keyIsWordBreak && !isEngineAction && !rawPreedit_.empty() && options_.spellCheckWithDicts && dictionary_ != nullptr &&
-                    dictionary_->hasWord(lotus::case_map::toLower(rawPreedit_))) {
-                    commit_ = rawPreedit_;
-                    commit_.push_back(keyRune);
-                    rawPreedit_.clear();
-                    context_->resetBuf();
-                    updateEncodedPreedit();
-                    return true;
+                if (keyIsWordBreak && !isEngineAction && !rawPreedit_.empty() && options_.autoNonVnRestore && options_.spellCheckWithDicts &&
+                    dictionary_ != nullptr && !dictionary_->words().empty()) {
+                    lowerBuffer_.resize(rawPreedit_.size());
+                    for (std::size_t i = 0; i < rawPreedit_.size(); ++i) {
+                        lowerBuffer_[i] = lotus::case_map::toLower(rawPreedit_[i]);
+                    }
+                    if (dictionary_->hasWord(lowerBuffer_)) {
+                        commit_ = rawPreedit_;
+                        commit_.push_back(keyRune);
+                        rawPreedit_.clear();
+                        context_->resetBuf();
+                        updateEncodedPreedit();
+                        return true;
+                    }
                 }
 
                 const auto w2uMode      = options_.w2u.value_or(lotus::W2uMode::NonStart);
@@ -634,6 +645,9 @@ namespace fcitx {
             }
 
             std::u32string takeCommit() override {
+                if (commit_.empty()) {
+                    return {};
+                }
                 std::u32string out;
                 encodeTextInto(commit_, out);
                 commit_.clear();
@@ -777,19 +791,15 @@ namespace fcitx {
                 if (options_.outputCharset == lotus::Charset::Unicode) {
                     return;
                 }
+                if (rawPreedit_.empty()) {
+                    encodedPreedit_.clear();
+                    return;
+                }
                 encodeTextInto(rawPreedit_, encodedPreedit_);
             }
 
             void encodeTextInto(std::u32string_view text, std::u32string& out) const {
-                out.clear();
-                if (options_.outputCharset == lotus::Charset::Unicode) {
-                    for (const char32_t codePoint : text) {
-                        out.push_back(isValidCodePoint(codePoint) ? codePoint : lotus::utf8::kReplacement);
-                    }
-                    return;
-                }
-                const std::u32string decoded = lotus::utf8::decode(lotus::encode(options_.outputCharset, text));
-                out.append(decoded);
+                encodeCodepoints(out, text.data(), text.size(), options_.outputCharset);
             }
 
             [[nodiscard]] static bool isValidCodePoint(char32_t codePoint) noexcept {
@@ -829,6 +839,7 @@ namespace fcitx {
             std::shared_ptr<const lotus::Dictionary> dictionary_;
             std::u32string                           rawPreedit_;
             std::u32string                           encodedPreedit_;
+            std::u32string                           lowerBuffer_;
             std::u32string                           commit_;
         };
     } // namespace

@@ -29,8 +29,10 @@
 #include <fcitx/userinterface.h>
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <sys/socket.h>
+#include <tuple>
 #include <sys/un.h>
 
 namespace fcitx {
@@ -56,6 +58,18 @@ namespace fcitx {
 
     bool isEchoFrontend(std::string_view frontend) {
         return frontend == "dbus" || frontend == "fcitx4" || frontend == "x11" || frontend == "xim";
+    }
+
+    std::optional<uint32_t> lockedModsForWlr(const LotusEngine& engine, const InputContext& ic) {
+#if defined(LOTUS_HAVE_XKB_STATE_MASK)
+        if (auto mask = engine.instance()->xkbStateMask(ic.display())) {
+            return std::get<2>(*mask);
+        }
+#else
+        (void)engine;
+        (void)ic;
+#endif
+        return std::nullopt;
     }
 
     LotusState::LotusState(LotusEngine* engine, InputContext* ic) : engine_(*engine), ic_(*ic) {
@@ -97,7 +111,7 @@ namespace fcitx {
     }
 
     bool LotusState::x11Usable() const {
-        return *engine_.config().preferVirtualKeyboard && getEnv("WAYLAND_DISPLAY").empty() && LotusX11Keyboard::instance().available();
+        return *engine_.config().preferVirtualKeyboard && !engine_.hasWaylandDisplay() && LotusX11Keyboard::instance().available();
     }
 
     bool LotusState::injectionUsable() const {
@@ -558,8 +572,9 @@ namespace fcitx {
         const int         commitMs     = clampDelay(appRuleSetting_.commitInterval > 0 ? appRuleSetting_.commitInterval : *engine_.config().defaultCommitInterval);
         const uint32_t    preDelay     = computeCommitPreDelay(commitMs);
         if (!echoFrontend && vkUsable()) {
-            auto& wlr     = LotusWlrVirtualKeyboard::instance();
-            auto  emitNow = [&wlr, addedUtf8] { return wlr.emit(0, addedUtf8, true, false); };
+            auto& wlr        = LotusWlrVirtualKeyboard::instance();
+            const auto lockedMods = lockedModsForWlr(engine_, ic_);
+            auto       emitNow = [&wlr, addedUtf8, lockedMods] { return wlr.emit(0, addedUtf8, true, false, lockedMods); };
             if (preDelay > 0) {
                 wlr.runAfter(static_cast<int>(preDelay), emitNow);
                 return;
@@ -624,8 +639,9 @@ namespace fcitx {
             echoDriven = echoFrontend;
             if (!echoDriven) {
                 flushCommitBatchNow();
-                auto&             wlr     = LotusWlrVirtualKeyboard::instance();
-                auto              emitNow = [&wlr, burstCount, addedUtf8, dotAnchor] { return wlr.emit(burstCount, addedUtf8, true, dotAnchor); };
+                auto&             wlr        = LotusWlrVirtualKeyboard::instance();
+                const auto        lockedMods = lockedModsForWlr(engine_, ic_);
+                auto              emitNow = [&wlr, burstCount, addedUtf8, dotAnchor, lockedMods] { return wlr.emit(burstCount, addedUtf8, true, dotAnchor, lockedMods); };
                 const std::string wlrLog  = "wlr-virtual-keyboard: sent " + std::to_string(burstCount) + " backspaces + keys for [" + addedUtf8 + "]";
                 if (preDelay > 0) {
                     wlr.runAfter(static_cast<int>(preDelay), emitNow);
@@ -728,7 +744,8 @@ namespace fcitx {
 
     bool LotusState::injectEchoBurst(size_t count) {
         switch (injectionBackend_) {
-            case InjectionBackend::WlrVirtualKeyboard: return LotusWlrVirtualKeyboard::instance().emit(static_cast<int>(count), "", false);
+            case InjectionBackend::WlrVirtualKeyboard:
+                return LotusWlrVirtualKeyboard::instance().emit(static_cast<int>(count), "", false, false, lockedModsForWlr(engine_, ic_));
             case InjectionBackend::X11Test: return LotusX11Keyboard::instance().emit(static_cast<int>(count), "", static_cast<int>(burstIntervalMs_), false);
             case InjectionBackend::None: break;
         }
@@ -1261,7 +1278,10 @@ namespace fcitx {
                 reset();
             }
         }
-        ensureUinputConnection();
+        // Only uinput-backed modes (and an in-flight replacement) need the keyboard socket.
+        if (isUinputMode(currentMode()) || g_isDeleting.load(std::memory_order_acquire)) {
+            ensureUinputConnection();
+        }
         completePendingReplacement();
         finishOverdueReplacement();
 

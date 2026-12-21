@@ -216,6 +216,14 @@ namespace fcitx {
         }
 
         /**
+         * @brief Whether the process has a Wayland display connection.
+         * @return True when WAYLAND_DISPLAY is non-empty.
+         */
+        [[nodiscard]] bool hasWaylandDisplay() const {
+            return hasWaylandDisplay_;
+        }
+
+        /**
          * @brief Gets the custom keymap configuration.
          * @return Reference to custom keymap.
          */
@@ -278,6 +286,7 @@ namespace fcitx {
         TrackableObjectReference<InputContext> activeContext_;
         std::string                            activeProgram_;
         bool                                   isGnome_ = false;
+        bool                                   hasWaylandDisplay_ = false;
         mutable std::mutex                     appRulesMutex_;
         std::unordered_map<KeySym, LotusMode>  modeMenuMapping_;
         std::unique_ptr<EventSourceIO>         mouseEventSource_;

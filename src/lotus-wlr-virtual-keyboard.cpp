@@ -146,6 +146,70 @@ namespace fcitx {
         void ignoreKeyboardRepeatInfo(void* /*data*/, wl_keyboard* /*keyboard*/, int32_t /*rate*/, int32_t /*delay*/) {}
 
         constexpr std::string_view kCustomKeymapName = "lotus-wlr-virtual-keyboard";
+        constexpr std::string_view kMergedTypeName    = "LOTUS_VK_LITERAL";
+
+        // Static text keymap covers ASCII, Vietnamese precomposed/decomposed letters,
+        // and the Smooth anchor. Unsupported code points fall back to the temporary
+        // per-burst keymap path.
+        constexpr size_t   kStaticTextCapacity = 512;
+        constexpr size_t   kStaticSlotLimit    = 0x2100;
+        constexpr uint16_t kStaticSlotNone     = 0xFFFF;
+
+        struct StaticTextTable {
+            std::array<uint32_t, kStaticTextCapacity> codePoints{};
+            std::array<uint16_t, kStaticSlotLimit>    slots{};
+            size_t                                    count = 0;
+
+            StaticTextTable() {
+                slots.fill(kStaticSlotNone);
+                const auto add = [this](uint32_t cp) {
+                    if (cp >= slots.size() || slots[cp] != kStaticSlotNone || count >= codePoints.size()) {
+                        return;
+                    }
+                    slots[cp]    = static_cast<uint16_t>(count);
+                    codePoints[count++] = cp;
+                };
+                add('\t');
+                add('\n');
+                add('\r');
+                for (uint32_t cp = 0x20; cp <= 0x7E; ++cp) {
+                    add(cp);
+                }
+                for (uint32_t cp = 0xC0; cp <= 0xFF; ++cp) {
+                    if (cp != 0xD7 && cp != 0xF7) {
+                        add(cp);
+                    }
+                }
+                for (uint32_t cp = 0x100; cp <= 0x17F; ++cp) {
+                    add(cp);
+                }
+                add(0x1A0);
+                add(0x1A1);
+                add(0x1AF);
+                add(0x1B0);
+                add(0x300);
+                add(0x301);
+                add(0x303);
+                add(0x309);
+                add(0x323);
+                for (uint32_t cp = 0x1EA0; cp <= 0x1EF9; ++cp) {
+                    add(cp);
+                }
+                add(kDotAnchorCodePoint);
+            }
+
+            [[nodiscard]] int slotFor(uint32_t cp) const {
+                if (cp >= slots.size() || slots[cp] == kStaticSlotNone) {
+                    return -1;
+                }
+                return slots[cp];
+            }
+        };
+
+        const StaticTextTable& staticTextTable() {
+            static const StaticTextTable table;
+            return table;
+        }
     } // namespace
 
     LotusWlrVirtualKeyboard& LotusWlrVirtualKeyboard::instance() {
@@ -164,7 +228,12 @@ namespace fcitx {
         keymapObserver_.reset();
         keymapSet_          = false;
         keymapIsCompositor_ = false;
+        keymapIsMerged_     = false;
         compositorKeymap_.clear();
+        mergedKeymap_.clear();
+        mergedTextXkbBase_ = 0;
+        mergedTextCount_   = 0;
+        mergedKeymapValid_ = false;
         resetKeymapFds();
         manager_.reset();
         seat_.reset();
@@ -259,6 +328,8 @@ namespace fcitx {
         compositorKeymapFd_.reset();
         keymapFdSlot_           = 0;
         compositorKeymapCached_ = false;
+        modifiersApplied_       = false;
+        appliedLockedMods_      = 0;
     }
 
     bool LotusWlrVirtualKeyboard::writeKeymapToFd(int fd, std::string_view keymap) {
@@ -389,7 +460,144 @@ namespace fcitx {
             return false;
         }
         keymapIsCompositor_ = false;
+        keymapIsMerged_     = false;
+        modifiersApplied_   = false;
         return true;
+    }
+
+    bool LotusWlrVirtualKeyboard::buildMergedKeymap() {
+        if (compositorKeymap_.empty() || compositorKeymap_.find(kMergedTypeName) != std::string::npos) {
+            return false;
+        }
+
+        const auto sectionEnd = [this](std::string_view header) -> size_t {
+            const size_t start = compositorKeymap_.find(header);
+            if (start == std::string::npos) {
+                return std::string::npos;
+            }
+            return compositorKeymap_.find("\n};", start);
+        };
+
+        const size_t keycodesEnd = sectionEnd("xkb_keycodes");
+        const size_t typesEnd    = sectionEnd("xkb_types");
+        const size_t symbolsEnd  = sectionEnd("xkb_symbols");
+        if (keycodesEnd == std::string::npos || typesEnd == std::string::npos || symbolsEnd == std::string::npos || keycodesEnd >= typesEnd || typesEnd >= symbolsEnd) {
+            return false;
+        }
+
+        const size_t maxKeyword = compositorKeymap_.find("maximum", compositorKeymap_.find("xkb_keycodes"));
+        if (maxKeyword == std::string::npos || maxKeyword >= keycodesEnd) {
+            return false;
+        }
+        const size_t eq = compositorKeymap_.find('=', maxKeyword);
+        if (eq == std::string::npos || eq >= keycodesEnd) {
+            return false;
+        }
+        size_t maxBegin = eq + 1;
+        while (maxBegin < keycodesEnd && (compositorKeymap_[maxBegin] == ' ' || compositorKeymap_[maxBegin] == '\t')) {
+            ++maxBegin;
+        }
+        size_t maxEnd = maxBegin;
+        uint64_t existingMax = 0;
+        while (maxEnd < keycodesEnd && compositorKeymap_[maxEnd] >= '0' && compositorKeymap_[maxEnd] <= '9') {
+            existingMax = existingMax * 10U + static_cast<uint64_t>(compositorKeymap_[maxEnd] - '0');
+            if (existingMax > 0xFFFFFFF0ULL) {
+                return false;
+            }
+            ++maxEnd;
+        }
+        if (maxEnd == maxBegin) {
+            return false;
+        }
+
+        const auto&  table = staticTextTable();
+        const uint64_t base = std::max<uint64_t>(1024U, existingMax + 1U);
+        if (table.count == 0 || base + table.count - 1U > 0xFFFFFFF0ULL) {
+            return false;
+        }
+
+        std::string keycodeDecls;
+        std::string symbolDecls;
+        keycodeDecls.reserve(table.count * 24U);
+        symbolDecls.reserve(table.count * 80U);
+        for (size_t i = 0; i < table.count; ++i) {
+            const std::string index = std::to_string(i);
+            const auto        pad   = index.size() < 3U ? std::string(3U - index.size(), '0') : std::string();
+            keycodeDecls += "\t<L";
+            keycodeDecls += pad;
+            keycodeDecls += index;
+            keycodeDecls += "> = ";
+            keycodeDecls += std::to_string(base + i);
+            keycodeDecls += ";\n";
+
+            symbolDecls += "\tkey <L";
+            symbolDecls += pad;
+            symbolDecls += index;
+            symbolDecls += "> { type = \"";
+            symbolDecls += kMergedTypeName;
+            symbolDecls += "\", [ ";
+            appendXkbSymName(symbolDecls, table.codePoints[i]); // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
+            symbolDecls += " ] };\n";
+        }
+
+        constexpr std::string_view literalType =
+            "\n\ttype \"LOTUS_VK_LITERAL\" {\n"
+            "\t\tmodifiers = Shift + Lock;\n"
+            "\t\tmap[Shift] = Level1;\n"
+            "\t\tmap[Lock] = Level1;\n"
+            "\t\tmap[Shift+Lock] = Level1;\n"
+            "\t\tlevel_name[Level1] = \"Base\";\n"
+            "\t};\n";
+
+        std::string out;
+        out.reserve(compositorKeymap_.size() + keycodeDecls.size() + symbolDecls.size() + literalType.size() + 64U);
+        const auto appendRange = [&out, this](size_t from, size_t to) { out.append(compositorKeymap_, from, to - from); };
+
+        size_t cursor = 0;
+        appendRange(cursor, maxBegin);
+        out += std::to_string(base + table.count - 1U);
+        cursor = maxEnd;
+        appendRange(cursor, keycodesEnd);
+        out += keycodeDecls;
+        cursor = keycodesEnd;
+        appendRange(cursor, typesEnd);
+        out += literalType;
+        cursor = typesEnd;
+        appendRange(cursor, symbolsEnd);
+        out += symbolDecls;
+        cursor = symbolsEnd;
+        appendRange(cursor, compositorKeymap_.size());
+
+        mergedKeymap_      = std::move(out);
+        mergedTextXkbBase_ = static_cast<uint32_t>(base);
+        mergedTextCount_   = table.count;
+        mergedKeymapValid_ = true;
+        return true;
+    }
+
+    bool LotusWlrVirtualKeyboard::uploadMergedKeymap() {
+        if (!mergedKeymapValid_ && !buildMergedKeymap()) {
+            return false;
+        }
+        if (!uploadKeymapBytes(mergedKeymap_)) {
+            return false;
+        }
+        keymapIsCompositor_ = false;
+        keymapIsMerged_     = true;
+        modifiersApplied_   = false;
+        return true;
+    }
+
+    bool LotusWlrVirtualKeyboard::restoreBaseKeymap() {
+        if (!compositorKeymap_.empty()) {
+            if (!mergedKeymapValid_ && !buildMergedKeymap()) {
+                return restoreCompositorKeymap();
+            }
+            if (uploadMergedKeymap()) {
+                return true;
+            }
+        }
+        return restoreCompositorKeymap();
     }
 
     bool LotusWlrVirtualKeyboard::restoreCompositorKeymap() {
@@ -420,6 +628,8 @@ namespace fcitx {
         zwp_virtual_keyboard_v1_keymap(keyboard_.get(), WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, compositorKeymapFd_.get(), static_cast<uint32_t>(compositorKeymap_.size() + 1));
         keymapSet_          = true;
         keymapIsCompositor_ = true;
+        keymapIsMerged_     = false;
+        modifiersApplied_   = false;
         return true;
     }
 
@@ -474,7 +684,8 @@ namespace fcitx {
         }
         // Our own keymaps are echoed back whenever the virtual keyboard owns the
         // seat; only remember keymaps that belong to the real keyboards.
-        if (std::string_view(data.data(), len).find(kCustomKeymapName) != std::string_view::npos) {
+        const std::string_view received(data.data(), len);
+        if (received.find(kCustomKeymapName) != std::string_view::npos || received.find(kMergedTypeName) != std::string_view::npos) {
             return;
         }
         const std::string_view keymap(data.data(), len);
@@ -488,6 +699,12 @@ namespace fcitx {
         compositorKeymap_.assign(keymap);
         compositorKeymapCached_ = false;
         keymapIsCompositor_     = false;
+        keymapIsMerged_         = false;
+        mergedKeymap_.clear();
+        mergedTextXkbBase_ = 0;
+        mergedTextCount_   = 0;
+        mergedKeymapValid_ = false;
+        modifiersApplied_  = false;
     }
 
     void LotusWlrVirtualKeyboard::compositorKeymap(void* data, wl_keyboard* /*keyboard*/, uint32_t format, int32_t fd, uint32_t size) {
@@ -503,6 +720,25 @@ namespace fcitx {
         zwp_virtual_keyboard_v1_key(keyboard_.get(), time_++, evdevKey, WL_KEYBOARD_KEY_STATE_RELEASED);
     }
 
+    void LotusWlrVirtualKeyboard::tapTextSlot(size_t slot, bool track) {
+        if (slot >= mergedTextCount_ || mergedTextXkbBase_ == 0) {
+            return;
+        }
+        tap(mergedTextXkbBase_ + static_cast<uint32_t>(slot) - 8U, track);
+    }
+
+    void LotusWlrVirtualKeyboard::applyLockedModifiers(std::optional<uint32_t> lockedMods) {
+        if (!keyboard_ || !keymapSet_ || !lockedMods.has_value()) {
+            return;
+        }
+        if (modifiersApplied_ && appliedLockedMods_ == *lockedMods) {
+            return;
+        }
+        zwp_virtual_keyboard_v1_modifiers(keyboard_.get(), 0, 0, *lockedMods, 0);
+        appliedLockedMods_ = *lockedMods;
+        modifiersApplied_  = true;
+    }
+
     bool LotusWlrVirtualKeyboard::consumeEcho(uint32_t code, uint32_t time) {
         std::scoped_lock lock(deviceMutex_);
         for (auto it = echo_.begin(); it != echo_.end(); ++it) {
@@ -514,11 +750,11 @@ namespace fcitx {
         return false;
     }
 
-    bool LotusWlrVirtualKeyboard::emit(int backspaces, std::string_view utf8, bool trackEcho, bool anchorDot) {
-        return emitImpl(backspaces, utf8, trackEcho, anchorDot);
+    bool LotusWlrVirtualKeyboard::emit(int backspaces, std::string_view utf8, bool trackEcho, bool anchorDot, std::optional<uint32_t> lockedMods) {
+        return emitImpl(backspaces, utf8, trackEcho, anchorDot, lockedMods);
     }
 
-    bool LotusWlrVirtualKeyboard::emitImpl(int count, std::string_view utf8, bool trackEcho, bool anchorDot) {
+    bool LotusWlrVirtualKeyboard::emitImpl(int count, std::string_view utf8, bool trackEcho, bool anchorDot, std::optional<uint32_t> lockedMods) {
         count = std::max(count, 0);
         std::vector<uint32_t> cps;
         if (!utf8.empty()) {
@@ -547,11 +783,75 @@ namespace fcitx {
         if (echo_.size() > 512) {
             echo_.clear();
         }
+
+        const auto& table = staticTextTable();
+        bool        useMerged = !compositorKeymap_.empty();
+        if (useMerged) {
+            for (const uint32_t cp : cps) {
+                if (table.slotFor(cp) < 0) {
+                    useMerged = false;
+                    break;
+                }
+            }
+            if (useMerged && anchorDot && table.slotFor(kDotAnchorCodePoint) < 0) {
+                useMerged = false;
+            }
+            if (useMerged && !mergedKeymapValid_) {
+                useMerged = buildMergedKeymap();
+            }
+            if (useMerged && !keymapIsMerged_) {
+                useMerged = uploadMergedKeymap();
+            }
+        }
+
         bool ok = true;
+        if (useMerged) {
+            // The persistent merged keymap already contains the physical layout and all
+            // static text slots, so the whole burst is one batch and one final drain.
+            applyLockedModifiers(lockedMods);
+            if (anchorDot) {
+                const int anchorSlot = table.slotFor(kDotAnchorCodePoint);
+                if (anchorSlot >= 0) {
+                    // Wayland keeps request order; the final drain releases the anchor
+                    // before the backspaces without a separate roundtrip.
+                    tapTextSlot(static_cast<size_t>(anchorSlot), trackEcho);
+                } else {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                for (int i = 0; i < count; ++i) {
+                    tap(KEY_BACKSPACE, trackEcho);
+                }
+                const size_t start = anchored ? 1U : 0U;
+                for (size_t i = start; i < cps.size(); ++i) {
+                    const int slot = table.slotFor(cps[i]); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                    if (slot < 0) {
+                        ok = false;
+                        break;
+                    }
+                    tapTextSlot(static_cast<size_t>(slot), trackEcho);
+                }
+            }
+            if (wl_display_roundtrip(display_.get()) < 0) {
+                ok = false;
+            }
+            keymapFdSlot_ = 0;
+            injecting_.store(false, std::memory_order_release);
+            if (!ok) {
+                echo_.clear();
+                LOTUS_ERROR("wlr-virtual-keyboard: merged keymap burst failed");
+            }
+            return ok;
+        }
+
+        // Fallback for unsupported code points or when the compositor keymap was not
+        // observed yet: keep the temporary per-burst keymap path.
         if (anchorDot && !anchored) {
             const std::array<uint32_t, 1> anchor{kDotAnchorCodePoint};
             ok = uploadKeymap(anchor.data(), anchor.size());
             if (ok) {
+                applyLockedModifiers(lockedMods);
                 tap(kTextKeys[0], trackEcho);
                 wl_display_roundtrip(display_.get());
             }
@@ -570,11 +870,12 @@ namespace fcitx {
         };
         size_t pos = 0;
         if (cps.empty()) {
-            // Movement-only bursts stay on the compositor keymap so its xkb state is not recreated.
-            if (!restoreCompositorKeymap()) {
+            // Movement-only bursts stay on the base keymap so its xkb state is not recreated.
+            if (!restoreBaseKeymap()) {
                 ok = uploadKeymap(nullptr, 0);
             }
             if (ok) {
+                applyLockedModifiers(lockedMods);
                 moveKeys();
             }
         } else {
@@ -585,6 +886,7 @@ namespace fcitx {
                 if (!ok) {
                     break;
                 }
+                applyLockedModifiers(lockedMods);
                 if (first) {
                     moveKeys();
                     first = false;
@@ -593,16 +895,17 @@ namespace fcitx {
                     tap(kTextKeys[i], trackEcho); // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
                 }
                 // Drain key taps under the temporary keymap before overwriting it with
-                // the next chunk or restoring the compositor keymap.
+                // the next chunk or restoring the base keymap.
                 if (wl_display_roundtrip(display_.get()) < 0) {
                     ok = false;
                     break;
                 }
                 pos += n;
             }
-            // Always put the compositor keymap back, even when a later chunk
+            // Always put the base keymap back, even when a later chunk
             // failed, so a broken burst cannot leave the text keymap behind.
-            restoreCompositorKeymap();
+            restoreBaseKeymap();
+            applyLockedModifiers(lockedMods);
         }
         if (wl_display_roundtrip(display_.get()) < 0) {
             ok = false;

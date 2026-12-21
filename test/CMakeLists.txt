@@ -163,6 +163,8 @@ add_lotus_headless_test(
     USES_KB_SOCKET
 )
 add_lotus_headless_test(TARGET dict_reload SOURCES dict-reload.cpp LABELS "integration;dictionary")
+add_lotus_headless_test(TARGET unikey_dataset SOURCES unikey-dataset.cpp LABELS "integration;unikey;dataset")
+target_compile_definitions(unikey_dataset PRIVATE LOTUS_DATASET_DIR="${PROJECT_SOURCE_DIR}/dataset")
 add_lotus_headless_test(TARGET config_enum_names SOURCES config-enum-names.cpp LABELS "unit;config")
 if(BUILD_UINPUT)
     pkg_check_modules(LIBEVDEV REQUIRED IMPORTED_TARGET libevdev)

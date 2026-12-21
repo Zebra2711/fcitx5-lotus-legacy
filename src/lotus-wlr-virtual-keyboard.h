@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -114,16 +115,15 @@ namespace fcitx {
      * @brief Wayland zwp_virtual_keyboard_v1 helper.
      *
      * Sends BackSpace, Shift+Left and Unicode on one virtual-keyboard channel so the compositor preserves order.
-     * Shift is set with zwp_virtual_keyboard_v1_modifiers, not a real Shift key. The modifier state is mirrored from
-     * the physical keyboard so a held Shift keeps later forwarded keys uppercase and a release clears it again.
+     * Locked modifiers are re-applied with zwp_virtual_keyboard_v1_modifiers after a keymap change.
      *
-     * Movements that only need BackSpace/Left/Delete run on the compositor's own keymap. A custom XKB keymap is used
-     * only while Unicode keys are being injected, then the compositor keymap is restored. A different keymap can be
-     * pushed to the focused client, recreating its xkb state and silently dropping held modifiers (Shift, NumLock).
+     * A keymap swap can recreate the focused client's xkb state and silently drop locked modifiers such as NumLock.
+     * The temporary keymap path remains only as a fallback for unknown code points or missing compositor keymaps.
      *
-     * A whole burst is queued in one batch (load keymap, inject keys, restore keymap) and drained with a single
-     * roundtrip. Keymap bytes live in reusable memfds; the compositor keymap is only written once and an unload
-     * just re-sends its fd.
+     * The text slots are merged into a persistent copy of the compositor keymap, so the compositor layout stays
+     * usable and no keymap is uploaded or restored per burst. If a burst contains a code point outside the static
+     * table (or the compositor keymap is unavailable), the old temporary keymap path is used as a fallback.
+     * Keymap bytes live in reusable memfds.
      *
      * available() only looks for the manager global; the virtual keyboard device itself is created on the first
      * emit, so simply probing the compositor has no visible side effect.
@@ -132,31 +132,13 @@ namespace fcitx {
       public:
         static LotusWlrVirtualKeyboard& instance();
 
-        bool                            emit(int backspaces, std::string_view utf8, bool trackEcho = true, bool anchorDot = false);
+        bool                            emit(int backspaces, std::string_view utf8, bool trackEcho = true, bool anchorDot = false,
+                                             std::optional<uint32_t> lockedMods = std::nullopt);
         [[nodiscard]] bool              injecting() const {
             return injecting_.load(std::memory_order_acquire);
         }
         bool consumeEcho(uint32_t code, uint32_t time);
 
-        /**
-         * @brief Keeps the virtual keyboard's Shift in sync with the physical Shift key.
-         *
-         * Applies the state immediately and re-applies it after each keymap upload,
-         * which resets the compositor's modifiers. Without the sync, a held Shift is
-         * lost on forwarded keys, and a released Shift stays stuck and upcases later keys.
-         *
-         * @param down True while the user holds Shift.
-         */
-        void setUserShift(bool down);
-
-        /**
-         * @brief Keeps the virtual keyboard's Shift and locked CapsLock in sync with the user's state.
-         * @param shiftDown True while the user holds Shift.
-         * @param capsLockOn True while CapsLock is locked on.
-         * @param sync When true, flushes updated modifiers to the compositor immediately; when false,
-         *             records them so the next emitImpl() applies them after its keymap cycle.
-         */
-        void setUserModifiers(bool shiftDown, bool capsLockOn, bool sync = true);
         /**
          * @brief Hands a delayed task to the shared runner.
          * @param delayMs Delay in milliseconds.
@@ -192,6 +174,9 @@ namespace fcitx {
         bool                                      ensureDevice();
         bool                                      uploadKeymap(const uint32_t* cps, size_t n);
         bool                                      uploadKeymapBytes(std::string_view keymap);
+        bool                                      uploadMergedKeymap();
+        bool                                      buildMergedKeymap();
+        bool                                      restoreBaseKeymap();
         bool                                      restoreCompositorKeymap();
         static bool                               writeKeymapToFd(int fd, std::string_view keymap);
         int                                       keymapFdForUpload();
@@ -200,8 +185,10 @@ namespace fcitx {
         void                                      storeCompositorKeymap(uint32_t format, int fd, uint32_t size);
         static void                               compositorKeymap(void* data, wl_keyboard* keyboard, uint32_t format, int32_t fd, uint32_t size);
         void                                      tap(uint32_t evdevKey, bool track);
-        void                                      syncModifiers(bool flush = true);
-        bool                                      emitImpl(int count, std::string_view utf8, bool trackEcho, bool anchorDot);
+        void                                      tapTextSlot(size_t slot, bool track);
+        void                                      applyLockedModifiers(std::optional<uint32_t> lockedMods);
+        bool                                      emitImpl(int count, std::string_view utf8, bool trackEcho, bool anchorDot,
+                                                           std::optional<uint32_t> lockedMods);
         void                                      disconnect();
 
         WlDisplayPtr                              display_;          ///< Display opened on the first probe
@@ -211,18 +198,23 @@ namespace fcitx {
         ZwpVirtualKeyboardManagerPtr              manager_;          ///< Manager global of the compositor
         ZwpVirtualKeyboardPtr                     keyboard_;         ///< Virtual keyboard device, created on the first emit
         std::string                               compositorKeymap_; ///< Exact XKB_V1 keymap the compositor uses for the seat
+        std::string                               mergedKeymap_;     ///< Persistent compositor keymap plus static text slots
+        uint32_t                                  mergedTextXkbBase_ = 0; ///< First XKB keycode of the static text slots
+        size_t                                    mergedTextCount_   = 0; ///< Number of static text slots in mergedKeymap_
+        bool                                      mergedKeymapValid_ = false;
         std::vector<FdGuard>                      keymapFds_;        ///< Reusable memfds, one per in-flight custom upload
         size_t                                    keymapFdSlot_ = 0;
         FdGuard                                   compositorKeymapFd_;             ///< Memfd holding the cached compositor keymap
         bool                                      compositorKeymapCached_ = false; ///< Whole compositorKeymap_ already written to the fd
+        bool                                      modifiersApplied_       = false; ///< Locked modifiers were sent after the last keymap upload
+        uint32_t                                  appliedLockedMods_      = 0;     ///< Last locked modifier mask sent to the compositor
         uint32_t                                  time_                   = 1;
         std::atomic<bool>                         injecting_              = false;
         bool                                      probed_                 = false;
         bool                                      keymapSet_              = false;
         bool                                      keymapIsCompositor_     = false;
+        bool                                      keymapIsMerged_         = false;
         bool                                      supported_              = false;
-        std::atomic<bool>                         userShift_              = false;
-        std::atomic<bool>                         userCapsLock_           = false;
         std::deque<std::pair<uint32_t, uint32_t>> echo_;
         std::mutex                                deviceMutex_; ///< Serialises the Wayland device: all device, keymap and fd state below requires it
 
