@@ -37,6 +37,10 @@ struct UnikeyOptions {
     int useIME; // for Win32 only
     int spellCheckEnabled;
     int autoNonVnRestore;
+    // Standalone w -> ư conversion control. Both zero preserve the legacy
+    // "convert everywhere" behavior for other users of this library.
+    int w2uDisabled;
+    int w2uNonStart;
 };
 
 #define UKOPT_FLAG_ALL 0xFFFFFFFF

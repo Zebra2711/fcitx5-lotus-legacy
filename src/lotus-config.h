@@ -79,7 +79,8 @@ namespace fcitx {
     FCITX_CONFIG_ENUM_NAME_WITH_I18N(InterfaceLanguage, N_("English"), N_("Vietnamese"));
 
     /**
-     * @brief Vietnamese input engine implementation.
+     * @brief Vietnamese core engine label. Both choices use the incremental DFA engine when
+     *        UseDFA is enabled; disabling it routes to the vendored Unikey core.
      */
     enum class InputEngine : std::uint8_t {
         Lotus,
@@ -205,6 +206,7 @@ namespace fcitx {
         OptionWithAnnotation<LotusMode, LotusModeI18NAnnotation>   mode{this, "Mode", _("Mode"), LotusMode::Preedit};
         OptionWithAnnotation<InputMethodId, InputMethodAnnotation> inputMethod{this, "InputMethod", _("Input Method"), InputMethodId::Telex};
         OptionWithAnnotation<InputEngine, InputEngineI18NAnnotation> inputEngine{this, "InputEngine", _("Input Engine"), InputEngine::Lotus};
+        Option<bool> useDFA{this, "UseDFA", _("Use DFA Engine"), true};
         OptionWithAnnotation<Charset, EnumAnnotation> outputCharset{this, "OutputCharset", _("Output Charset"), Charset::Unicode}; KeyListOption modeMenuKey{
             this, "ModeMenuKey", _("Mode Menu Hotkey"), {Key("grave")}, KeyListConstrain({KeyConstrainFlag::AllowModifierLess, KeyConstrainFlag::AllowModifierOnly})};
         KeyListOption cycleModeKey{this, "CycleModeKey", _("Cycle Mode Hotkey"), {}, KeyListConstrain({KeyConstrainFlag::AllowModifierLess, KeyConstrainFlag::AllowModifierOnly})};

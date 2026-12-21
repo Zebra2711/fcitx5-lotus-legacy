@@ -17,7 +17,6 @@
 #include "lotus-x11-keyboard.h"
 
 #include "emoji.h"
-#include "input_method.h"
 #include "key_processor.h"
 #include "utf8.h"
 
@@ -65,21 +64,7 @@ namespace fcitx {
 
     void LotusState::setEngine() {
         lotusEngine_.reset();
-
-        lotus::InputMethod inputMethod;
-        bool                  spellCheckWithDicts = true;
-        if (engine_.config().inputMethod.value() == lotus::InputMethodId::Custom) {
-            std::unordered_map<std::string, std::string> definition;
-            for (const auto& keymap : *engine_.customKeymap().customKeymap) {
-                definition.emplace(*keymap.key, *keymap.value);
-            }
-            // Go's NewCustomEngine parsed the custom definition and left spell checking off.
-            inputMethod          = lotus::parseInputMethod(definition);
-            spellCheckWithDicts  = false;
-        } else {
-            inputMethod = lotus::cachedInputMethod(engine_.config().inputMethod.value());
-        }
-        lotusEngine_ = makeLotusInputBackend(engine_, std::move(inputMethod), spellCheckWithDicts);
+        lotusEngine_ = makeLotusInputBackend(engine_);
         lotusEngine_->setMacroTable(engine_.macroTable());
         lotusEngine_->setDictionary(engine_.dictionary());
         setOption();
@@ -866,9 +851,19 @@ namespace fcitx {
 
         if (isBackspace(currentSym) || currentSym == FcitxKey_Return) {
             if (isBackspace(currentSym)) {
+                if (oldPreBuffer_.empty()) {
+                    keyEvent.forward();
+                    return;
+                }
                 hasHistory_ = true;
-                lotusEngine_->processKey(FcitxKey_BackSpace, {});
+                // Backspace deletes exactly one character in the app, so mirror that in the engine
+                // instead of undoing the last raw key (which would need an injected replacement).
+                std::u32string text = oldPreBuffer_;
+                text.pop_back();
+                lotusEngine_->rebuildFromText(text);
                 oldPreBuffer_ = pullPreeditString();
+                keyEvent.forward();
+                return;
             } else {
                 hasHistory_ = false;
                 (*lotusEngine_).reset();

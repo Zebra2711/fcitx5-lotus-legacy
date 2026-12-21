@@ -96,7 +96,7 @@ SettingsPage {
                 SettingRow {
                     title: Backend.optionTitle("InputEngine")
                     showSeparator: true
-                    tooltipText: I18n.tr("Vietnamese engine implementation: Lotus is the built-in engine, Unikey uses the classic Unikey engine.")
+                    tooltipText: I18n.tr("Vietnamese core engine label. Both choices use the incremental raw-buffer DFA engine while Use DFA Engine is enabled.")
 
                     DDropdown {
                         compactMode: true
@@ -107,6 +107,18 @@ SettingsPage {
                             value: root.strVal("InputEngine", String(Backend.optionDefault("InputEngine")))
                         }
                         onValueChanged: val => Backend.setValue("InputEngine", val)
+                    }
+                }
+
+                SettingRow {
+                    title: Backend.optionTitle("UseDFA")
+                    showSeparator: true
+                    tooltipText: I18n.tr("Use the incremental raw-buffer DFA engine. Turn off to use the vendored Unikey core.")
+
+                    DToggle {
+                        hideText: true
+                        checked: root.boolVal("UseDFA", Boolean(Backend.optionDefault("UseDFA")))
+                        onToggled: val => Backend.setValue("UseDFA", val)
                     }
                 }
 

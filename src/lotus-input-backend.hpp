@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Per-context Vietnamese input engine abstraction (Lotus or Unikey).
+ * Per-context Vietnamese input engine abstraction (DFA or vendored Unikey).
  */
 #ifndef _FCITX5_LOTUS_INPUT_BACKEND_HPP_
 #define _FCITX5_LOTUS_INPUT_BACKEND_HPP_
@@ -16,7 +16,6 @@
 #include <string_view>
 
 namespace lotus {
-    struct InputMethod;
     struct Options;
     class Dictionary;
     class MacroTable;
@@ -28,8 +27,8 @@ namespace fcitx {
     /**
      * @brief Per-context input engine driven by LotusState.
      *
-     * Both the native Lotus engine (lotus::KeyProcessor) and the vendored Unikey engine implement
-     * this interface so the input state does not depend on a concrete engine.
+     * The UseDFA configuration selects either the shared incremental DFA engine or the vendored
+     * Unikey core; this interface keeps the input state independent of the concrete implementation.
      */
     class LotusInputBackend {
       public:
@@ -100,13 +99,11 @@ namespace fcitx {
     };
 
     /**
-     * @brief Creates the backend selected by the user configuration.
+     * @brief Creates the backend selected by the UseDFA configuration.
      * @param engine Lotus engine owning the configuration.
-     * @param inputMethod Parsed input method of the native engine.
-     * @param spellCheckWithDictsDefault Default dictionary lookup flag of the native engine.
-     * @return New per-context backend.
+     * @return DFA backend when UseDFA is enabled, otherwise the vendored Unikey backend.
      */
-    std::unique_ptr<LotusInputBackend> makeLotusInputBackend(const LotusEngine& engine, lotus::InputMethod inputMethod, bool spellCheckWithDictsDefault);
+    std::unique_ptr<LotusInputBackend> makeLotusInputBackend(const LotusEngine& engine);
 
 } // namespace fcitx
 

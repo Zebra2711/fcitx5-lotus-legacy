@@ -5,6 +5,7 @@
  */
 
 #include "keycons.h"
+#include <cstdint>
 #include <iostream>
 #include <mutex>
 #include <stdlib.h>
@@ -735,18 +736,9 @@ ConSeqInfo CSeqList[] = {{1, {vnl_b, vnl_nonVnChar, vnl_nonVnChar}, false},
                          {1, {vnl_x, vnl_nonVnChar, vnl_nonVnChar}, false}};
 
 const int VSeqCount = sizeof(VSeqList) / sizeof(VowelSeqInfo);
-struct VSeqPair {
-    VnLexiName v[3];
-    VowelSeq vs;
-};
-VSeqPair SortedVSeqList[VSeqCount];
-
 const int CSeqCount = sizeof(CSeqList) / sizeof(ConSeqInfo);
-struct CSeqPair {
-    VnLexiName c[3];
-    ConSeq cs;
-};
-CSeqPair SortedCSeqList[CSeqCount];
+static_assert(VSeqCount <= 127 && CSeqCount <= 127,
+              "lookup tables store sequence ids in int8_t");
 
 struct VCPair {
     VowelSeq v;
@@ -827,6 +819,120 @@ VCPair VCPairList[] = {{vs_a, cs_c},    {vs_a, cs_ch},   {vs_a, cs_m},
 
 const int VCPairCount = sizeof(VCPairList) / sizeof(VCPair);
 
+namespace {
+    // All lookups below used to be bsearch/linear scans. The Vietnamese sequence
+    // vocabulary is tiny, so precompute dense tables once and make every lookup
+    // O(1) with a single indexed read.
+    constexpr int kConTableDim = 24;
+    constexpr int kVowelSymbolCount = 12;
+    constexpr int kVowelTableDim = kVowelSymbolCount + 1;
+    constexpr int kNonVowelIndex = kVowelSymbolCount;
+
+    int8_t gVowelIndex[vnl_lastChar];
+    int8_t gConIndex[vnl_lastChar];
+    int gConSymbolCount = 0;
+    int8_t gVSeqLookup[kVowelTableDim][kVowelTableDim][kVowelTableDim];
+    int8_t gCSeqLookup[kConTableDim][kConTableDim][kConTableDim];
+    uint8_t gValidCV[CSeqCount][VSeqCount];
+    uint8_t gValidVC[VSeqCount][CSeqCount];
+
+    inline int mapVowelSymbol(VnLexiName v) {
+        if (v == vnl_nonVnChar)
+            return kNonVowelIndex;
+        if (v < 0 || v >= vnl_lastChar)
+            return -1;
+        return gVowelIndex[v];
+    }
+
+    inline int mapConSymbol(VnLexiName c) {
+        if (c < 0 || c >= vnl_lastChar)
+            return -1;
+        return gConIndex[c];
+    }
+
+    inline int mapConLookupSymbol(VnLexiName c) {
+        if (c == vnl_nonVnChar)
+            return gConSymbolCount;
+        return mapConSymbol(c);
+    }
+
+    void initSequenceLookupTables() {
+        const VnLexiName vowelSymbols[kVowelSymbolCount] = {
+            vnl_a, vnl_ar, vnl_ab, vnl_e, vnl_er, vnl_i,
+            vnl_o, vnl_or, vnl_oh, vnl_u, vnl_uh, vnl_y};
+
+        for (int i = 0; i < vnl_lastChar; ++i) {
+            gVowelIndex[i] = -1;
+            gConIndex[i] = -1;
+        }
+        for (int i = 0; i < kVowelSymbolCount; ++i)
+            gVowelIndex[vowelSymbols[i]] = static_cast<int8_t>(i);
+        for (auto &plane : gVSeqLookup)
+            for (auto &row : plane)
+                for (auto &cell : row)
+                    cell = -1;
+
+        gConSymbolCount = 0;
+        for (int i = 0; i < CSeqCount; ++i) {
+            for (int k = 0; k < 3; ++k) {
+                const VnLexiName c = CSeqList[i].c[k];
+                if (c != vnl_nonVnChar && gConIndex[c] < 0) {
+                    if (gConSymbolCount >= kConTableDim - 1)
+                        return;
+                    gConIndex[c] = static_cast<int8_t>(gConSymbolCount++);
+                }
+            }
+        }
+        for (auto &plane : gCSeqLookup)
+            for (auto &row : plane)
+                for (auto &cell : row)
+                    cell = -1;
+
+        for (int i = 0; i < VSeqCount; ++i) {
+            const int a = mapVowelSymbol(VSeqList[i].v[0]);
+            const int b = mapVowelSymbol(VSeqList[i].v[1]);
+            const int c = mapVowelSymbol(VSeqList[i].v[2]);
+            if (a >= 0 && b >= 0 && c >= 0)
+                gVSeqLookup[a][b][c] = static_cast<int8_t>(i);
+        }
+        for (int i = 0; i < CSeqCount; ++i) {
+            const int a = mapConLookupSymbol(CSeqList[i].c[0]);
+            const int b = mapConLookupSymbol(CSeqList[i].c[1]);
+            const int c = mapConLookupSymbol(CSeqList[i].c[2]);
+            if (a >= 0 && b >= 0 && c >= 0)
+                gCSeqLookup[a][b][c] = static_cast<int8_t>(i);
+        }
+
+        static const VowelSeq kAfterK[] = {vs_e, vs_i, vs_y, vs_er, vs_eo,
+                                           vs_eu, vs_eru, vs_ia, vs_ie, vs_ier,
+                                           vs_ieu, vs_ieru, vs_nil};
+        for (int c = 0; c < CSeqCount; ++c) {
+            for (int v = 0; v < VSeqCount; ++v) {
+                const VowelSeqInfo &vInfo = VSeqList[v];
+                bool ok = true;
+                if ((c == cs_gi && vInfo.v[0] == vnl_i) ||
+                    (c == cs_qu && (vInfo.v[0] == vnl_u || vInfo.v[0] == vnl_uh)) ||
+                    (c == cs_q)) {
+                    ok = false;
+                } else if (c == cs_k) {
+                    int i = 0;
+                    while (kAfterK[i] != vs_nil && kAfterK[i] != v)
+                        ++i;
+                    ok = (kAfterK[i] != vs_nil);
+                }
+                gValidCV[c][v] = static_cast<uint8_t>(ok);
+            }
+        }
+        memset(gValidVC, 0, sizeof(gValidVC));
+        for (int i = 0; i < VCPairCount; ++i) {
+            const VCPair &p = VCPairList[i];
+            if (p.v >= 0 && p.v < VSeqCount && p.c >= 0 && p.c < CSeqCount &&
+                VSeqList[p.v].conSuffix && CSeqList[p.c].suffix)
+                gValidVC[p.v][p.c] = 1;
+        }
+    }
+} // namespace
+
 // TODO: auto-complete: e.g. luan -> lua^n
 
 typedef int (UkEngine::*UkKeyProc)(UkKeyEvent &ev);
@@ -861,101 +967,22 @@ ConSeq lookupCSeq(VnLexiName c1, VnLexiName c2 = vnl_nonVnChar,
 
 bool UkEngine::m_classInit = false;
 
-//------------------------------------------------
-int tripleVowelCompare(const void *p1, const void *p2) {
-    VSeqPair *t1 = (VSeqPair *)p1;
-    VSeqPair *t2 = (VSeqPair *)p2;
-
-    for (int i = 0; i < 3; i++) {
-        if (t1->v[i] < t2->v[i])
-            return -1;
-        if (t1->v[i] > t2->v[i])
-            return 1;
-    }
-    return 0;
-}
-
-//------------------------------------------------
-int tripleConCompare(const void *p1, const void *p2) {
-    CSeqPair *t1 = (CSeqPair *)p1;
-    CSeqPair *t2 = (CSeqPair *)p2;
-
-    for (int i = 0; i < 3; i++) {
-        if (t1->c[i] < t2->c[i])
-            return -1;
-        if (t1->c[i] > t2->c[i])
-            return 1;
-    }
-    return 0;
-}
-
-//------------------------------------------------
-int VCPairCompare(const void *p1, const void *p2) {
-    VCPair *t1 = (VCPair *)p1;
-    VCPair *t2 = (VCPair *)p2;
-
-    if (t1->v < t2->v)
-        return -1;
-    if (t1->v > t2->v)
-        return 1;
-
-    if (t1->c < t2->c)
-        return -1;
-    if (t1->c > t2->c)
-        return 1;
-    return 0;
-}
-
 //----------------------------------------------------------
 bool isValidCV(ConSeq c, VowelSeq v) {
     if (c == cs_nil || v == vs_nil)
         return true;
-
-    VowelSeqInfo &vInfo = VSeqList[v];
-
-    // gi doesn't go with i
-    // qu doesn't go with u, uh
-    // q  doesn't go with any vowel
-    if ((c == cs_gi && vInfo.v[0] == vnl_i) ||
-        (c == cs_qu && (vInfo.v[0] == vnl_u || vInfo.v[0] == vnl_uh)) ||
-        (c == cs_q))
+    if (c < 0 || c >= CSeqCount || v < 0 || v >= VSeqCount)
         return false;
-
-    // k can only go with the following vowel sequences
-    if (c == cs_k) {
-        static VowelSeq kVseq[] = {vs_e,   vs_i,    vs_y,  vs_er, vs_eo,
-                                   vs_eu,  vs_eru,  vs_ia, vs_ie, vs_ier,
-                                   vs_ieu, vs_ieru, vs_nil};
-        int i;
-        for (i = 0; kVseq[i] != vs_nil && kVseq[i] != v; i++)
-            ;
-        return (kVseq[i] != vs_nil);
-    }
-
-    // More checks
-    return true;
+    return gValidCV[c][v] != 0;
 }
 
 //----------------------------------------------------------
 bool isValidVC(VowelSeq v, ConSeq c) {
     if (v == vs_nil || c == cs_nil)
         return true;
-
-    VowelSeqInfo &vInfo = VSeqList[v];
-    if (!vInfo.conSuffix)
+    if (v < 0 || v >= VSeqCount || c < 0 || c >= CSeqCount)
         return false;
-
-    ConSeqInfo &cInfo = CSeqList[c];
-    if (!cInfo.suffix)
-        return false;
-
-    VCPair p;
-    p.v = v;
-    p.c = c;
-    if (bsearch(&p, VCPairList, VCPairCount, sizeof(VCPair), VCPairCompare))
-        return true;
-
-    return false;
+    return gValidVC[v][c] != 0;
 }
 
 //----------------------------------------------------------
@@ -992,25 +1019,9 @@ bool isValidCVC(ConSeq c1, VowelSeq v, ConSeq c2) {
 
 //------------------------------------------------
 void engineClassInit() {
-    int i, j;
+    initSequenceLookupTables();
 
-    for (i = 0; i < VSeqCount; i++) {
-        for (j = 0; j < 3; j++)
-            SortedVSeqList[i].v[j] = VSeqList[i].v[j];
-        SortedVSeqList[i].vs = (VowelSeq)i;
-    }
-
-    for (i = 0; i < CSeqCount; i++) {
-        for (j = 0; j < 3; j++)
-            SortedCSeqList[i].c[j] = CSeqList[i].c[j];
-        SortedCSeqList[i].cs = (ConSeq)i;
-    }
-
-    qsort(SortedVSeqList, VSeqCount, sizeof(VSeqPair), tripleVowelCompare);
-    qsort(SortedCSeqList, CSeqCount, sizeof(CSeqPair), tripleConCompare);
-    qsort(VCPairList, VCPairCount, sizeof(VCPair), VCPairCompare);
-
-    for (i = 0; i < vnl_lastChar; i++)
+    for (int i = 0; i < vnl_lastChar; i++)
         IsVnVowel[i] = true;
 
     unsigned char ch;
@@ -1027,30 +1038,22 @@ void engineClassInit() {
 
 //------------------------------------------------
 VowelSeq lookupVSeq(VnLexiName v1, VnLexiName v2, VnLexiName v3) {
-    VSeqPair key;
-    key.v[0] = v1;
-    key.v[1] = v2;
-    key.v[2] = v3;
-
-    VSeqPair *pInfo = (VSeqPair *)bsearch(&key, SortedVSeqList, VSeqCount,
-                                          sizeof(VSeqPair), tripleVowelCompare);
-    if (pInfo == 0)
+    const int a = mapVowelSymbol(v1);
+    const int b = mapVowelSymbol(v2);
+    const int c = mapVowelSymbol(v3);
+    if (a < 0 || b < 0 || c < 0)
         return vs_nil;
-    return pInfo->vs;
+    return static_cast<VowelSeq>(gVSeqLookup[a][b][c]);
 }
 
 //------------------------------------------------
 ConSeq lookupCSeq(VnLexiName c1, VnLexiName c2, VnLexiName c3) {
-    CSeqPair key;
-    key.c[0] = c1;
-    key.c[1] = c2;
-    key.c[2] = c3;
-
-    CSeqPair *pInfo = (CSeqPair *)bsearch(&key, SortedCSeqList, CSeqCount,
-                                          sizeof(CSeqPair), tripleConCompare);
-    if (pInfo == 0)
+    const int a = mapConLookupSymbol(c1);
+    const int b = mapConLookupSymbol(c2);
+    const int c = mapConLookupSymbol(c3);
+    if (a < 0 || b < 0 || c < 0)
         return cs_nil;
-    return pInfo->cs;
+    return static_cast<ConSeq>(gCSeqLookup[a][b][c]);
 }
 
 //------------------------------------------------------------------
@@ -1772,6 +1775,15 @@ int UkEngine::processTelexW(UkKeyEvent &ev) {
     usedAsMapChar = false;
     ret = processHook(ev);
     if (ret == 0) {
+        // processHook already appended the literal w when no vowel mark applied.
+        // W2U only controls the standalone w -> ư fallback; the w mark on existing
+        // vowels above must keep working even when standalone conversion is disabled.
+        const bool allowStandalone =
+            !m_pCtrl->options.w2uDisabled &&
+            !(m_pCtrl->options.w2uNonStart && atWordBeginning());
+        if (!allowStandalone) {
+            return ret;
+        }
         if (m_current >= 0)
             m_current--;
         ev.evType = vneMapChar;
@@ -2457,12 +2469,21 @@ void UkEngine::rebuildChar(VnLexiName ch, int &backs, unsigned char *outBuf,
 //  outSize: [in] size of buffer in bytes
 //           [out] bytes written to buffer
 //----------------------------------------------------------
+VnCharset *UkEngine::getOutputCharset() const {
+    const int charsetId = m_pCtrl->charsetId;
+    if (charsetId != m_charsetId) {
+        m_pCharset = VnCharsetLibObj.getVnCharset(charsetId);
+        m_charsetId = charsetId;
+    }
+    return m_pCharset;
+}
+
 int UkEngine::writeOutput(unsigned char *outBuf, int &outSize) {
     StdVnChar stdChar;
     int i, bytesWritten;
     int ret = 1;
     StringBOStream os(outBuf, outSize);
-    VnCharset *pCharset = VnCharsetLibObj.getVnCharset(m_pCtrl->charsetId);
+    VnCharset *pCharset = getOutputCharset();
     pCharset->startOutput();
 
     for (i = m_changePos; i <= m_current; i++) {
@@ -2502,7 +2523,7 @@ int UkEngine::getSeqSteps(int first, int last) const {
     StringBOStream os(0, 0);
     int i, bytesWritten;
 
-    VnCharset *pCharset = VnCharsetLibObj.getVnCharset(m_pCtrl->charsetId);
+    VnCharset *pCharset = getOutputCharset();
     pCharset->startOutput();
 
     for (i = first; i <= last; i++) {
@@ -2640,6 +2661,8 @@ UkEngine::UkEngine() {
     m_reverted = false;
     m_toEscape = false;
     m_keyRestored = false;
+    m_pCharset = nullptr;
+    m_charsetId = -1;
 }
 
 //----------------------------------------------------

@@ -10,14 +10,18 @@ endif()
 add_library(lotus_engine STATIC
     case_map.cpp
     composition.cpp
+    dfa_engine.cpp
     dictionary.cpp
     encoder.cpp
     engine.cpp
     engine_utils.cpp
     flattener.cpp
     input_method.cpp
+    input_methods.cpp
     key_processor.cpp
     macro_table.cpp
+    orthography.cpp
+    phonotactic.cpp
     rebuild.cpp
     rules_parser.cpp
     spelling.cpp

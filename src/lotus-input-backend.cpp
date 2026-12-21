@@ -3,12 +3,12 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Per-context input backends: the native Lotus KeyProcessor and the vendored Unikey engine.
+ * Per-context input backends: the incremental DFA engine and the vendored Unikey core.
  */
 #include "lotus-input-backend.hpp"
 
 #include "case_map.h"
-#include "charset.h"
+#include "dfa_engine.h"
 #include "dictionary.h"
 #include "encoder.h"
 #include "input_method.h"
@@ -17,6 +17,7 @@
 #include "keycons.h"
 #include "lotus-config.h"
 #include "lotus-engine.h"
+#include "data/input_method_data.h"
 #include "macro_table.h"
 #include "types.h"
 #include "ukengine.h"
@@ -29,6 +30,7 @@
 #include <fcitx-utils/keysym.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <memory>
@@ -39,48 +41,6 @@
 
 namespace fcitx {
     namespace {
-        /**
-         * @brief Native Lotus engine wrapper.
-         */
-        class LotusKeyProcessorBackend final : public LotusInputBackend {
-          public:
-            LotusKeyProcessorBackend(lotus::InputMethod inputMethod, bool spellCheckWithDictsDefault) : processor_(std::move(inputMethod), spellCheckWithDictsDefault) {}
-
-            void setOptions(const lotus::Options& options) override {
-                processor_.setOptions(options);
-            }
-            void setMacroTable(std::shared_ptr<const lotus::MacroTable> table) override {
-                processor_.setMacroTable(std::move(table));
-            }
-            void setDictionary(std::shared_ptr<const lotus::Dictionary> dictionary) override {
-                processor_.setDictionary(std::move(dictionary));
-            }
-            bool processKey(uint32_t keyVal, lotus::KeyStates states) override {
-                return processor_.processKey(keyVal, states);
-            }
-            [[nodiscard]] const std::u32string& preedit() const override {
-                return processor_.preedit();
-            }
-            std::u32string takeCommit() override {
-                return processor_.takeCommit();
-            }
-            void commitPreedit() override {
-                processor_.commitPreedit();
-            }
-            void reset() override {
-                processor_.reset();
-            }
-            void rebuildFromText(std::u32string_view text) override {
-                processor_.rebuildFromText(text);
-            }
-            void setMacroEnabled(bool enabled) override {
-                processor_.setMacroEnabled(enabled);
-            }
-
-          private:
-            lotus::KeyProcessor processor_;
-        };
-
         std::u32string replaceAll(std::u32string_view text, std::u32string_view needle, std::u32string_view replacement) {
             if (needle.empty()) {
                 return std::u32string(text);
@@ -120,6 +80,349 @@ namespace fcitx {
             return text;
         }
 
+        /**
+         * @brief Per-context backend for the incremental DFA engine.
+         *
+         * The core engine owns a fixed raw buffer, cached state history and static tables. This
+         * adapter only bridges UTF-32 output to the configured charset, handles word boundaries,
+         * macros and dictionary fallback, and keeps all working buffers pre-reserved outside the
+         * key path.
+         */
+        class LotusDfaBackend final : public LotusInputBackend {
+          public:
+            explicit LotusDfaBackend(const LotusEngine& engine) : owner_(engine) {
+                preedit_.reserve(kReserveCodepoints);
+                commit_.reserve(kReserveCodepoints);
+            }
+
+            void setOptions(const lotus::Options& options) override {
+                options_ = options;
+                lotus::dfa::Options dfaOptions{};
+                dfaOptions.method           = owner_.config().inputMethod.value();
+                dfaOptions.modernStyle      = options_.modernStyle;
+                dfaOptions.freeMarking      = options_.freeMarking;
+                dfaOptions.ddFreeStyle      = options_.ddFreeStyle;
+                dfaOptions.autoNonVnRestore = options_.autoNonVnRestore;
+                dfaOptions.w2u              = options_.w2u.value_or(lotus::W2uMode::NonStart);
+                dfaOptions.bracket          = options_.bracketTransform.value_or(lotus::BracketTransformMode::Disabled);
+                for (const auto& keymap : *owner_.customKeymap().customKeymap) {
+                    const auto keyText = *keymap.key;
+                    if (keyText.empty()) {
+                        continue;
+                    }
+                    const std::u32string decoded = lotus::utf8::decode(keyText);
+                    if (decoded.empty() || decoded.front() >= 128U) {
+                        continue;
+                    }
+                    lotus::dfa::KeyAction action;
+                    if (lotus::dfa::parseKeyActionName(*keymap.value, action)) {
+                        dfaOptions.custom[static_cast<std::size_t>(decoded.front())] = action;
+                    }
+                }
+                dfa_.setOptions(dfaOptions);
+                if (!dfa_.isEmpty()) {
+                    refreshPreedit();
+                }
+            }
+
+            void setMacroTable(std::shared_ptr<const lotus::MacroTable> table) override {
+                macroTable_ = std::move(table);
+            }
+
+            void setDictionary(std::shared_ptr<const lotus::Dictionary> dictionary) override {
+                dictionary_ = std::move(dictionary);
+            }
+
+            bool processKey(uint32_t keyVal, lotus::KeyStates states) override {
+                if (states.intersects(lotus::kInvalidStates)) {
+                    if (!dfa_.isEmpty()) {
+                        commitCurrentDisplay();
+                    }
+                    return false;
+                }
+
+                if (keyVal == static_cast<uint32_t>(lotus::kFcitxBackSpace)) {
+                    if (dfa_.isEmpty()) {
+                        return false;
+                    }
+                    (void)dfa_.backspace();
+                    refreshPreedit();
+                    return true;
+                }
+
+                if (keyVal == static_cast<uint32_t>(lotus::kFcitxTab)) {
+                    if (options_.macroEnabled && macroTable_ != nullptr && !macroTable_->empty() && !dfa_.isEmpty()) {
+                        if (const auto macro = macroTable_->get(dfa_.rawView())) {
+                            const std::u32string expanded = expandMacroText(dfa_.rawView(), *macro, options_);
+                            encodeTo(commit_, expanded.data(), expanded.size());
+                            dfa_.reset();
+                            preedit_.clear();
+                            return true;
+                        }
+                    }
+                    commitCurrentDisplay();
+                    return false;
+                }
+
+                char32_t keyRune = static_cast<char32_t>(keyVal);
+                if (states.has(lotus::KeyState::Lock)) {
+                    keyRune = lotus::dfa::toUpperAscii(keyRune);
+                }
+                const bool validState = !states.intersects(lotus::kInvalidStates);
+                const bool printable  = validState && keyRune >= 0x20U && keyRune != 0x7FU && !(keyRune >= 0x80U && keyRune < 0xA0U) && keyRune < 0xFF00U;
+                if (!printable) {
+                    if (!dfa_.isEmpty()) {
+                        commitCurrentDisplay();
+                    }
+                    return false;
+                }
+
+                const bool wordBreak = lotus::utils::isWordBreakSymbol(keyRune);
+                if (wordBreak) {
+                    if (dfa_.isActionKey(keyRune)) {
+                        const lotus::dfa::KeyResult result = dfa_.processKey(keyRune);
+                        if (result == lotus::dfa::KeyResult::Handled) {
+                            refreshPreedit();
+                            return true;
+                        }
+                        // AppendedLiteral: the action did not apply, so the key is the word-break
+                        // character itself and is already part of the output/raw buffer.
+                        commitCurrentDisplay();
+                        return true;
+                    }
+                    handleWordBreak(keyRune);
+                    return true;
+                }
+
+                const lotus::dfa::KeyResult result = dfa_.processKey(keyRune);
+                if (result == lotus::dfa::KeyResult::Full) {
+                    commitCurrentDisplay();
+                    return false;
+                }
+                refreshPreedit();
+                return true;
+            }
+
+            [[nodiscard]] const std::u32string& preedit() const override {
+                return preedit_;
+            }
+
+            std::u32string takeCommit() override {
+                if (commit_.empty()) {
+                    return {};
+                }
+                std::u32string out = commit_;
+                commit_.clear();
+                return out;
+            }
+
+            void commitPreedit() override {
+                if (!dfa_.isEmpty()) {
+                    commit_ = preedit_;
+                } else {
+                    commit_.clear();
+                }
+                preedit_.clear();
+                dfa_.reset();
+            }
+
+            void reset() override {
+                dfa_.reset();
+                preedit_.clear();
+                commit_.clear();
+            }
+
+            void rebuildFromText(std::u32string_view text) override {
+                dfa_.rebuildFromText(text);
+                commit_.clear();
+                refreshPreedit();
+            }
+
+            void setMacroEnabled(bool enabled) override {
+                options_.macroEnabled = enabled;
+            }
+
+          private:
+            static constexpr std::size_t kReserveCodepoints = 512U;
+
+            [[nodiscard]] bool shouldShowRaw() const noexcept {
+                if (!options_.autoNonVnRestore || dfa_.isEmpty() || !dfa_.hasAnyVietnameseRune()) {
+                    return false;
+                }
+                // dd is allowed even in a non-Vietnamese sequence because it is a common
+                // abbreviation, but only while no vowel has been typed yet.
+                if (options_.ddFreeStyle && !dfa_.hasAnyVowel()) {
+                    std::array<char32_t, lotus::dfa::kMaxOutput> output{};
+                    const std::size_t count = dfa_.renderOutput(output.data(), output.size());
+                    if (count > 0U && (output[count - 1U] == U'd' || output[count - 1U] == U'đ' || dfa_.containsDd())) {
+                        return false;
+                    }
+                }
+                if (options_.spellCheckWithDicts && dictionary_ != nullptr) {
+                    std::array<char32_t, lotus::dfa::kMaxOutput> lowered{};
+                    const std::size_t count = dfa_.renderOutput(lowered.data(), lowered.size());
+                    for (std::size_t i = 0; i < count; ++i) {
+                        lowered[i] = lotus::case_map::toLower(lowered[i]);
+                    }
+                    if (dictionary_->hasWordOrPrefix(std::u32string_view(lowered.data(), count))) {
+                        return false;
+                    }
+                }
+                return !dfa_.isValidPrefix();
+            }
+
+            [[nodiscard]] bool shouldRestoreAtWordBreak() noexcept {
+                if (!options_.autoNonVnRestore || !dfa_.hasAnyVietnameseRune()) {
+                    return false;
+                }
+                if (options_.ddFreeStyle && dfa_.containsDd()) {
+                    return false;
+                }
+                if (options_.spellCheckWithDicts) {
+                    if (dictionary_ == nullptr) {
+                        return true;
+                    }
+                    std::array<char32_t, lotus::dfa::kMaxOutput> lowered{};
+                    const std::size_t count = dfa_.renderOutput(lowered.data(), lowered.size());
+                    for (std::size_t i = 0; i < count; ++i) {
+                        lowered[i] = lotus::case_map::toLower(lowered[i]);
+                    }
+                    return !dictionary_->hasWord(std::u32string_view(lowered.data(), count));
+                }
+                return !dfa_.isValidComplete();
+            }
+
+            void handleWordBreak(char32_t keyRune) {
+                if (options_.macroEnabled && macroTable_ != nullptr && !macroTable_->empty() && !dfa_.isEmpty()) {
+                    if (const auto macro = macroTable_->get(dfa_.rawView())) {
+                        const std::u32string expanded = expandMacroText(dfa_.rawView(), *macro, options_);
+                        std::array<char32_t, kReserveCodepoints> buffer{};
+                        const std::size_t count = std::min(expanded.size(), buffer.size() - 1U);
+                        std::copy_n(expanded.begin(), static_cast<std::ptrdiff_t>(count), buffer.begin());
+                        buffer[count] = keyRune;
+                        encodeTo(commit_, buffer.data(), count + 1U);
+                        dfa_.reset();
+                        preedit_.clear();
+                        return;
+                    }
+                }
+                const bool restoreRaw = shouldRestoreAtWordBreak();
+                std::array<char32_t, lotus::dfa::kMaxOutput + 1U> buffer{};
+                const std::size_t count = restoreRaw ? dfa_.renderRaw(buffer.data(), lotus::dfa::kMaxOutput) : dfa_.renderOutput(buffer.data(), lotus::dfa::kMaxOutput);
+                buffer[count] = keyRune;
+                encodeTo(commit_, buffer.data(), count + 1U);
+                dfa_.reset();
+                preedit_.clear();
+            }
+
+            void refreshPreedit() {
+                if (dfa_.isEmpty()) {
+                    preedit_.clear();
+                    return;
+                }
+                std::array<char32_t, lotus::dfa::kMaxOutput> buffer{};
+                const std::size_t count = shouldShowRaw() ? dfa_.renderRaw(buffer.data(), buffer.size()) : dfa_.renderOutput(buffer.data(), buffer.size());
+                encodeTo(preedit_, buffer.data(), count);
+            }
+
+            void commitCurrentDisplay() {
+                if (dfa_.isEmpty()) {
+                    commit_.clear();
+                    preedit_.clear();
+                    return;
+                }
+                std::array<char32_t, lotus::dfa::kMaxOutput> buffer{};
+                const std::size_t count = shouldShowRaw() ? dfa_.renderRaw(buffer.data(), buffer.size()) : dfa_.renderOutput(buffer.data(), buffer.size());
+                encodeTo(commit_, buffer.data(), count);
+                preedit_.clear();
+                dfa_.reset();
+            }
+
+            void encodeTo(std::u32string& destination, const char32_t* text, std::size_t count) const {
+                destination.clear();
+                if (text == nullptr || count == 0U) {
+                    return;
+                }
+                const auto sanitize = [](char32_t codePoint) -> char32_t {
+                    if (codePoint > 0x10FFFFU || (codePoint >= 0xD800U && codePoint <= 0xDFFFU)) {
+                        return lotus::utf8::kReplacement;
+                    }
+                    return codePoint;
+                };
+                if (options_.outputCharset == lotus::Charset::Unicode) {
+                    for (std::size_t i = 0; i < count; ++i) {
+                        destination.push_back(sanitize(text[i]));
+                    }
+                    return;
+                }
+                const auto& table = lotus::data::kCharsetTables.at(static_cast<std::size_t>(options_.outputCharset));
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto found = table.find(text[i]);
+                    if (found == table.end()) {
+                        destination.push_back(sanitize(text[i]));
+                    } else {
+                        appendDecodedUtf8(destination, found->second);
+                    }
+                }
+            }
+
+            static void appendDecodedUtf8(std::u32string& out, std::string_view bytes) {
+                std::size_t i = 0;
+                while (i < bytes.size()) {
+                    const auto first = static_cast<unsigned char>(bytes[i]);
+                    if (first < 0x80U) {
+                        out.push_back(static_cast<char32_t>(first));
+                        ++i;
+                        continue;
+                    }
+                    std::size_t need = 0;
+                    char32_t value = 0;
+                    if ((first & 0xE0U) == 0xC0U) {
+                        need  = 2;
+                        value = first & 0x1FU;
+                    } else if ((first & 0xF0U) == 0xE0U) {
+                        need  = 3;
+                        value = first & 0x0FU;
+                    } else if ((first & 0xF8U) == 0xF0U) {
+                        need  = 4;
+                        value = first & 0x07U;
+                    } else {
+                        out.push_back(lotus::utf8::kReplacement);
+                        ++i;
+                        continue;
+                    }
+                    if (i + need > bytes.size()) {
+                        out.push_back(lotus::utf8::kReplacement);
+                        break;
+                    }
+                    bool valid = true;
+                    for (std::size_t k = 1; k < need; ++k) {
+                        const auto next = static_cast<unsigned char>(bytes[i + k]);
+                        if ((next & 0xC0U) != 0x80U) {
+                            valid = false;
+                            break;
+                        }
+                        value = (value << 6U) | (next & 0x3FU);
+                    }
+                    if (!valid) {
+                        out.push_back(lotus::utf8::kReplacement);
+                        ++i;
+                        continue;
+                    }
+                    out.push_back(value);
+                    i += need;
+                }
+            }
+
+            const LotusEngine&                       owner_;
+            lotus::dfa::Engine                       dfa_;
+            lotus::Options                           options_;
+            std::shared_ptr<const lotus::MacroTable> macroTable_;
+            std::shared_ptr<const lotus::Dictionary> dictionary_;
+            std::u32string                           preedit_;
+            std::u32string                           commit_;
+        };
+
         void initKeyMap(int keyMap[256]) {
             std::fill(keyMap, keyMap + 256, static_cast<int>(vneNormal));
         }
@@ -136,15 +439,12 @@ namespace fcitx {
             return it != kActions.end() ? it->second : static_cast<int>(vneNormal);
         }
 
-        void applyActionToMap(int keyMap[256], char32_t keyRune, const std::string& action, bool includeW) {
+        void applyActionToMap(int keyMap[256], char32_t keyRune, const std::string& action) {
             if (keyRune > 0xFFU) {
                 return;
             }
             const int unikeyAction = customActionFor(action);
             if (unikeyAction == static_cast<int>(vneNormal)) {
-                return;
-            }
-            if (unikeyAction == static_cast<int>(vne_telex_w) && !includeW) {
                 return;
             }
             const auto key = static_cast<unsigned char>(keyRune);
@@ -174,9 +474,9 @@ namespace fcitx {
         /**
          * @brief Per-context backend driving the vendored Unikey engine.
          *
-         * Unikey is a byte/UTF-8 engine keyed by US-ASCII keys. This wrapper keeps the same UTF-32
-         * preedit/commit contract as lotus::KeyProcessor, makes macro expansion follow the Lotus
-         * macro table (including $TIME/$DATE and capitalization), and applies the configured
+         * Unikey is a byte/UTF-8 engine keyed by US-ASCII keys. This wrapper keeps the same
+         * UTF-32 preedit/commit contract as lotus::KeyProcessor, makes macro expansion follow the
+         * Lotus macro table (including $TIME/$DATE and capitalization), and applies the configured
          * output charset at the boundary.
          */
         class LotusUnikeyBackend final : public LotusInputBackend {
@@ -184,6 +484,9 @@ namespace fcitx {
             explicit LotusUnikeyBackend(const LotusEngine& engine) : engine_(engine) {
                 method_  = std::make_unique<UnikeyInputMethod>();
                 context_ = std::make_unique<UnikeyInputContext>(method_.get());
+                rawPreedit_.reserve(kReserveCodepoints);
+                encodedPreedit_.reserve(kReserveCodepoints);
+                commit_.reserve(kReserveCodepoints);
             }
 
             void setOptions(const lotus::Options& options) override {
@@ -240,8 +543,8 @@ namespace fcitx {
                     return false;
                 }
 
-                const char32_t keyRune   = static_cast<char32_t>(keyVal);
-                const bool     isValid   = !states.intersects(lotus::kInvalidStates);
+                const char32_t keyRune = static_cast<char32_t>(keyVal);
+                const bool     isValid = !states.intersects(lotus::kInvalidStates);
                 const bool     printable = keyVal >= 0x20U && keyVal != 0x7FU && !(keyVal >= 0x80U && keyVal < 0xA0U) && keyVal < 0xFF00U;
                 if (!isValid || !printable) {
                     if (!rawPreedit_.empty()) {
@@ -327,11 +630,12 @@ namespace fcitx {
             }
 
             [[nodiscard]] const std::u32string& preedit() const override {
-                return encodedPreedit_;
+                return options_.outputCharset == lotus::Charset::Unicode ? rawPreedit_ : encodedPreedit_;
             }
 
             std::u32string takeCommit() override {
-                std::u32string out = encodeText(commit_);
+                std::u32string out;
+                encodeTextInto(commit_, out);
                 commit_.clear();
                 return out;
             }
@@ -382,13 +686,13 @@ namespace fcitx {
             }
 
           private:
+            static constexpr std::size_t kReserveCodepoints = 512U;
+
             [[nodiscard]] bool isActionKey(uint32_t keyVal) const {
                 if (keyVal >= 256U || !method_) {
                     return false;
                 }
-                int keyMap[256];
-                method_->sharedMem()->input.getKeyMap(keyMap);
-                return keyMap[keyVal] != static_cast<int>(vneNormal);
+                return method_->sharedMem()->input.getKeyMapEntry(keyVal) != static_cast<int>(vneNormal);
             }
 
             void applyInputMap() {
@@ -398,18 +702,17 @@ namespace fcitx {
                 int keyMap[256];
                 initKeyMap(keyMap);
 
-                const bool includeW        = options_.w2u.value_or(lotus::W2uMode::NonStart) != lotus::W2uMode::Disabled;
                 const bool includeBrackets = options_.bracketTransform.value_or(lotus::BracketTransformMode::Disabled) != lotus::BracketTransformMode::Disabled;
                 const auto inputMethod     = engine_.config().inputMethod.value();
 
-                auto       applyEntries = [&keyMap, includeW](const auto& entries) {
+                auto       applyEntries = [&keyMap](const auto& entries) {
                     for (const auto& entry : entries) {
                         const auto keyText = entry.first;
                         if (keyText.empty()) {
                             continue;
                         }
                         const char32_t keyRune = lotus::utf8::decode(keyText).front();
-                        applyActionToMap(keyMap, keyRune, entry.second, includeW);
+                        applyActionToMap(keyMap, keyRune, entry.second);
                     }
                 };
 
@@ -453,7 +756,7 @@ namespace fcitx {
                 // Unikey's native macro store is left empty: expansion is driven by the shared
                 // Lotus macro table so $TIME/$DATE and capitalization keep working. The engine
                 // already outputs UTF-8; conversion to the configured Lotus charset happens in
-                // encodeText().
+                // encodeTextInto().
                 UnikeyOptions opt{};
                 opt.freeMarking         = options_.freeMarking ? 1 : 0;
                 opt.modernStyle         = options_.modernStyle ? 1 : 0;
@@ -464,18 +767,33 @@ namespace fcitx {
                 opt.useIME              = 0;
                 opt.spellCheckEnabled   = options_.spellCheckWithDicts ? 1 : 0;
                 opt.autoNonVnRestore    = options_.autoNonVnRestore ? 1 : 0;
+                const auto w2uMode      = options_.w2u.value_or(lotus::W2uMode::NonStart);
+                opt.w2uDisabled         = w2uMode == lotus::W2uMode::Disabled ? 1 : 0;
+                opt.w2uNonStart         = w2uMode == lotus::W2uMode::NonStart ? 1 : 0;
                 method_->setOptions(&opt);
             }
 
             void updateEncodedPreedit() {
-                encodedPreedit_ = encodeText(rawPreedit_);
+                if (options_.outputCharset == lotus::Charset::Unicode) {
+                    return;
+                }
+                encodeTextInto(rawPreedit_, encodedPreedit_);
             }
 
-            [[nodiscard]] std::u32string encodeText(std::u32string_view text) const {
+            void encodeTextInto(std::u32string_view text, std::u32string& out) const {
+                out.clear();
                 if (options_.outputCharset == lotus::Charset::Unicode) {
-                    return lotus::utf8::sanitize(text);
+                    for (const char32_t codePoint : text) {
+                        out.push_back(isValidCodePoint(codePoint) ? codePoint : lotus::utf8::kReplacement);
+                    }
+                    return;
                 }
-                return lotus::utf8::decode(lotus::encode(options_.outputCharset, text));
+                const std::u32string decoded = lotus::utf8::decode(lotus::encode(options_.outputCharset, text));
+                out.append(decoded);
+            }
+
+            [[nodiscard]] static bool isValidCodePoint(char32_t codePoint) noexcept {
+                return codePoint <= 0x10FFFFU && !(codePoint >= 0xD800U && codePoint <= 0xDFFFU);
             }
 
             void syncFromEngine(std::optional<uint32_t> keyCode) {
@@ -491,15 +809,14 @@ namespace fcitx {
 
                 const int bufChars = context_->bufChars();
                 if (bufChars > 0) {
-                    const std::string bytes(reinterpret_cast<const char*>(context_->buf()), static_cast<std::size_t>(bufChars));
-                    rawPreedit_.append(lotus::utf8::decode(bytes));
+                    const std::string_view bytes(reinterpret_cast<const char*>(context_->buf()), static_cast<std::size_t>(bufChars));
+                    std::size_t            offset = 0;
+                    while (offset < bytes.size()) {
+                        rawPreedit_.push_back(lotus::utf8::decodeOne(bytes, offset));
+                    }
                 } else if (keyCode.has_value()) {
                     const uint32_t codePoint = *keyCode;
-                    if (codePoint > 0U && codePoint <= 0x10FFFFU && !(codePoint >= 0xD800U && codePoint <= 0xDFFFU)) {
-                        rawPreedit_.push_back(static_cast<char32_t>(codePoint));
-                    } else {
-                        rawPreedit_.push_back(lotus::utf8::kReplacement);
-                    }
+                    rawPreedit_.push_back(isValidCodePoint(codePoint) ? static_cast<char32_t>(codePoint) : lotus::utf8::kReplacement);
                 }
                 updateEncodedPreedit();
             }
@@ -516,11 +833,13 @@ namespace fcitx {
         };
     } // namespace
 
-    std::unique_ptr<LotusInputBackend> makeLotusInputBackend(const LotusEngine& engine, lotus::InputMethod inputMethod, bool spellCheckWithDictsDefault) {
-        if (engine.config().inputEngine.value() == InputEngine::Unikey) {
+    std::unique_ptr<LotusInputBackend> makeLotusInputBackend(const LotusEngine& engine) {
+        if (!engine.config().useDFA.value()) {
             return std::make_unique<LotusUnikeyBackend>(engine);
         }
-        return std::make_unique<LotusKeyProcessorBackend>(std::move(inputMethod), spellCheckWithDictsDefault);
+        // Both InputEngine::Lotus and InputEngine::Unikey labels use the incremental DFA core
+        // while UseDFA is enabled.
+        return std::make_unique<LotusDfaBackend>(engine);
     }
 
 } // namespace fcitx

@@ -106,6 +106,8 @@ protected:
     bool m_keyRestored;
     bool m_keyRestoring;
     UkOutputType m_outType;
+    mutable VnCharset *m_pCharset;
+    mutable int m_charsetId;
 
     struct WordInfo {
         // info for word ending at this position
@@ -132,6 +134,7 @@ protected:
     void markChange(int pos);
     void prepareBuffer(); // make sure we have a least 10 entries available
     int writeOutput(unsigned char *outBuf, int &outSize);
+    VnCharset *getOutputCharset() const;
     // int getSeqLength(int first, int last);
     int getSeqSteps(int first, int last) const;
     int getTonePosition(VowelSeq vs, bool terminated) const;

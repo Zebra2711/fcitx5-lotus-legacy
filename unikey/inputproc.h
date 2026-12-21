@@ -81,6 +81,9 @@ public:
     int setIM(UkInputMethod im);
     int setIM(int map[256]);
     void getKeyMap(int map[256]) const;
+    int getKeyMapEntry(unsigned int keyCode) const noexcept {
+        return keyCode < 256U ? m_keyMap[keyCode] : static_cast<int>(vneNormal);
+    }
 
     UkCharType getCharType(unsigned int keyCode) const;
 

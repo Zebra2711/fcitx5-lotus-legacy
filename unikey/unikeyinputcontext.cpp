@@ -23,6 +23,8 @@ void CreateDefaultUnikeyOptions(UnikeyOptions *pOpt) {
     pOpt->alwaysMacro = 0;
     pOpt->spellCheckEnabled = 1;
     pOpt->autoNonVnRestore = 0;
+    pOpt->w2uDisabled = 0;
+    pOpt->w2uNonStart = 0;
 }
 
 UnikeyInputMethod::UnikeyInputMethod()
@@ -64,6 +66,8 @@ void UnikeyInputMethod::setOptions(UnikeyOptions *pOpt) {
     sharedMem_->options.alwaysMacro = pOpt->alwaysMacro;
     sharedMem_->options.spellCheckEnabled = pOpt->spellCheckEnabled;
     sharedMem_->options.autoNonVnRestore = pOpt->autoNonVnRestore;
+    sharedMem_->options.w2uDisabled = pOpt->w2uDisabled;
+    sharedMem_->options.w2uNonStart = pOpt->w2uNonStart;
 }
 
 //--------------------------------------------

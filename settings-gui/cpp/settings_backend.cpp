@@ -1304,7 +1304,7 @@ QStringList SettingsBackend::sectionConfigKeys(const QString& sectionId) const {
         return {QStringLiteral("InterfaceLanguage")};
     }
     if (sectionId == QLatin1String("input")) {
-        return {QStringLiteral("InputEngine"), QStringLiteral("InputMethod"), QStringLiteral("Mode"), QStringLiteral("OutputCharset")};
+        return {QStringLiteral("InputEngine"), QStringLiteral("UseDFA"), QStringLiteral("InputMethod"), QStringLiteral("Mode"), QStringLiteral("OutputCharset")};
     }
     if (sectionId == QLatin1String("quick_keys")) {
         return {QStringLiteral("W2U"), QStringLiteral("BracketTransform")};
@@ -1586,6 +1586,7 @@ QVariantList SettingsBackend::getSectionResetChanges(const QString& sectionId) c
 
     static const QHash<QString, const char*> kKeyLabels = {
         {QStringLiteral("InputEngine"), "Input Engine"},
+        {QStringLiteral("UseDFA"), "Use DFA Engine"},
         {QStringLiteral("InputMethod"), "Input Method"},
         {QStringLiteral("Mode"), "Input Mode"},
         {QStringLiteral("OutputCharset"), "Output Charset"},

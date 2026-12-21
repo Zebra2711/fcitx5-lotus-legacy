@@ -203,6 +203,7 @@ namespace {
 
         QVariantList items = {
             enumItem(QStringLiteral("InputMethod"), QStringLiteral("Input Method"), QStringLiteral("Telex"), inputMethods),
+            makeItem(QStringLiteral("UseDFA"), QStringLiteral("Boolean"), QStringLiteral("Use DFA Engine"), true, {}),
             enumItem(QStringLiteral("Mode"), QStringLiteral("Input Mode"), QStringLiteral("Preedit"), modes),
             enumItem(QStringLiteral("OutputCharset"), QStringLiteral("Output Charset"), QStringLiteral("Unicode"), charsets),
             enumItem(QStringLiteral("W2U"), QStringLiteral("Type w as ư"), QStringLiteral("Non-Start"), transformThree),
