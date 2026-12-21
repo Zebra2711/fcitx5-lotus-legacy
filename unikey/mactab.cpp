@@ -6,6 +6,7 @@
 
 #include "mactab.h"
 #include "vnconv.h"
+#include <algorithm>
 #include <iostream>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,84 +16,102 @@ using namespace std;
 #define UKMACRO_VERSION_UTF8 1
 
 //---------------------------------------------------------------
+namespace {
+constexpr int kMacroHashBuckets = MAX_MACRO_ITEMS * 2;
+static_assert((kMacroHashBuckets & (kMacroHashBuckets - 1)) == 0,
+              "macro hash bucket count must be a power of two");
+
+inline StdVnChar stdToLower(StdVnChar x) {
+    if (x >= VnStdCharOffset &&
+        x < (VnStdCharOffset + TOTAL_ALPHA_VNCHARS) && !(x & 1))
+        return x + 1;
+    return x;
+}
+
+inline int compareNormalizedKey(const StdVnChar *a, const StdVnChar *b) {
+    int i = 0;
+    for (; a[i] != 0 && b[i] != 0; ++i) {
+        const StdVnChar lhs = stdToLower(a[i]);
+        const StdVnChar rhs = stdToLower(b[i]);
+        if (lhs < rhs)
+            return -1;
+        if (lhs > rhs)
+            return 1;
+    }
+    if (a[i] == 0)
+        return (b[i] == 0) ? 0 : -1;
+    return 1;
+}
+
+inline bool equalNormalizedKey(const StdVnChar *a, const StdVnChar *b) {
+    int i = 0;
+    for (;; ++i) {
+        const StdVnChar lhs = stdToLower(a[i]);
+        const StdVnChar rhs = stdToLower(b[i]);
+        if (lhs != rhs)
+            return false;
+        if (lhs == 0)
+            return true;
+    }
+}
+
+inline uint32_t hashNormalizedKey(const StdVnChar *key) {
+    uint32_t h = 2166136261u;
+    for (; *key != 0; ++key) {
+        h ^= static_cast<uint32_t>(stdToLower(*key));
+        h *= 16777619u;
+    }
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h;
+}
+} // namespace
+
 void CMacroTable::init() {
     m_memSize = MACRO_MEM_SIZE;
     m_count = 0;
     m_occupied = 0;
+    memset(m_buckets, 0, sizeof(m_buckets));
 }
 
 //---------------------------------------------------------------
-char *MacCompareStartMem;
-
-#define STD_TO_LOWER(x)                                                        \
-    (((x) >= VnStdCharOffset &&                                                \
-      (x) < (VnStdCharOffset + TOTAL_ALPHA_VNCHARS) && !((x) & 1))             \
-         ? (x + 1)                                                             \
-         : (x))
-
-int macCompare(const void *p1, const void *p2) {
-    StdVnChar *s1 =
-        (StdVnChar *)((char *)MacCompareStartMem + ((MacroDef *)p1)->keyOffset);
-    StdVnChar *s2 =
-        (StdVnChar *)((char *)MacCompareStartMem + ((MacroDef *)p2)->keyOffset);
-
-    int i;
-    StdVnChar ls1, ls2;
-
-    for (i = 0; s1[i] != 0 && s2[i] != 0; i++) {
-        ls1 = STD_TO_LOWER(s1[i]);
-        ls2 = STD_TO_LOWER(s2[i]);
-        if (ls1 > ls2)
-            return 1;
-        if (ls1 < ls2)
-            return -1;
-        /*
-        if (s1[i] > s2[i])
-            return 1;
-        if (s1[i] < s2[i])
-            return -1;
-        */
-    }
-    if (s1[i] == 0)
-        return (s2[i] == 0) ? 0 : -1;
-    return 1;
+void CMacroTable::indexItem(int idx) {
+    uint32_t bucket =
+        m_table[idx].keyHash & static_cast<uint32_t>(kMacroHashBuckets - 1);
+    while (m_buckets[bucket] != 0)
+        bucket = (bucket + 1) & static_cast<uint32_t>(kMacroHashBuckets - 1);
+    m_buckets[bucket] = static_cast<uint16_t>(idx + 1);
 }
 
 //---------------------------------------------------------------
-int macKeyCompare(const void *key, const void *ele) {
-    StdVnChar *s1 = (StdVnChar *)key;
-    StdVnChar *s2 = (StdVnChar *)((char *)MacCompareStartMem +
-                                  ((MacroDef *)ele)->keyOffset);
-
-    StdVnChar ls1, ls2;
-    int i;
-    for (i = 0; s1[i] != 0 && s2[i] != 0; i++) {
-        ls1 = STD_TO_LOWER(s1[i]);
-        ls2 = STD_TO_LOWER(s2[i]);
-        if (ls1 > ls2)
-            return 1;
-        if (ls1 < ls2)
-            return -1;
-        /*
-        if (s1[i] > s2[i])
-            return 1;
-        if (s1[i] < s2[i])
-            return -1;
-        */
-    }
-    if (s1[i] == 0)
-        return (s2[i] == 0) ? 0 : -1;
-    return 1;
+void CMacroTable::rebuildIndex() {
+    memset(m_buckets, 0, sizeof(m_buckets));
+    for (int i = 0; i < m_count; ++i)
+        indexItem(i);
 }
 
 //---------------------------------------------------------------
 const StdVnChar *CMacroTable::lookup(StdVnChar *key) {
-    MacCompareStartMem = m_macroMem;
-    MacroDef *p = (MacroDef *)bsearch(key, m_table, m_count, sizeof(MacroDef),
-                                      macKeyCompare);
-    if (p)
-        return (StdVnChar *)(m_macroMem + p->textOffset);
-    return 0;
+    if (key == nullptr || m_count == 0)
+        return nullptr;
+
+    const uint32_t hash = hashNormalizedKey(key);
+    uint32_t bucket = hash & static_cast<uint32_t>(kMacroHashBuckets - 1);
+    while (m_buckets[bucket] != 0) {
+        const MacroDef &def = m_table[m_buckets[bucket] - 1];
+        if (def.keyHash == hash) {
+            const StdVnChar *storedKey =
+                reinterpret_cast<const StdVnChar *>(m_macroMem + def.keyOffset);
+            if (equalNormalizedKey(storedKey, key))
+                return reinterpret_cast<const StdVnChar *>(m_macroMem +
+                                                           def.textOffset);
+        }
+        bucket = (bucket + 1) & static_cast<uint32_t>(kMacroHashBuckets - 1);
+    }
+    return nullptr;
 }
 
 //----------------------------------------------------------------------------
@@ -181,8 +200,17 @@ int CMacroTable::loadFromFile(const char *fname) {
             addItem(line, CONV_CHARSET_VIQR);
     }
     fclose(f);
-    MacCompareStartMem = m_macroMem;
-    qsort(m_table, m_count, sizeof(MacroDef), macCompare);
+    std::sort(m_table, m_table + m_count,
+              [this](const MacroDef &lhs, const MacroDef &rhs) {
+                  const StdVnChar *lhsKey =
+                      reinterpret_cast<const StdVnChar *>(m_macroMem +
+                                                          lhs.keyOffset);
+                  const StdVnChar *rhsKey =
+                      reinterpret_cast<const StdVnChar *>(m_macroMem +
+                                                          rhs.keyOffset);
+                  return compareNormalizedKey(lhsKey, rhsKey) < 0;
+              });
+    rebuildIndex();
     // Convert old version
     if (version != UKMACRO_VERSION_UTF8) {
         writeToFile(fname);
@@ -242,29 +270,26 @@ int CMacroTable::writeToFp(FILE *f) {
 int CMacroTable::addItem(const void *key, const void *text, int charset) {
     int ret;
     int inLen, maxOutLen;
-    int offset = m_occupied;
-    char *p = m_macroMem + offset;
+    const int keyOffset = m_occupied;
+    char *p = m_macroMem + keyOffset;
 
     if (m_count >= MAX_MACRO_ITEMS)
         return -1;
 
-    m_table[m_count].keyOffset = offset;
-
     // Convert macro key to VN standard
     inLen = -1; // input is null-terminated
     maxOutLen = MAX_MACRO_KEY_LEN * sizeof(StdVnChar);
-    if (maxOutLen + offset > m_memSize)
-        maxOutLen = m_memSize - offset;
+    if (maxOutLen + keyOffset > m_memSize)
+        maxOutLen = m_memSize - keyOffset;
     ret = VnConvert(charset, CONV_CHARSET_VNSTANDARD, (UKBYTE *)key,
                     (UKBYTE *)p, &inLen, &maxOutLen);
     if (ret != 0)
         return -1;
 
-    offset += maxOutLen;
-    p += maxOutLen;
+    int offset = keyOffset + maxOutLen;
+    p = m_macroMem + offset;
 
     // convert macro text to VN standard
-    m_table[m_count].textOffset = offset;
     inLen = -1; // input is null-terminated
     maxOutLen = MAX_MACRO_TEXT_LEN * sizeof(StdVnChar);
     if (maxOutLen + offset > m_memSize)
@@ -274,9 +299,15 @@ int CMacroTable::addItem(const void *key, const void *text, int charset) {
     if (ret != 0)
         return -1;
 
+    const int idx = m_count;
+    m_table[idx].keyOffset = keyOffset;
+    m_table[idx].textOffset = offset;
+    m_table[idx].keyHash = hashNormalizedKey(
+        reinterpret_cast<const StdVnChar *>(m_macroMem + keyOffset));
     m_occupied = offset + maxOutLen;
     m_count++;
-    return (m_count - 1);
+    indexItem(idx);
+    return idx;
 }
 
 //---------------------------------------------------------------
@@ -302,6 +333,7 @@ int CMacroTable::addItem(const char *item, int charset) {
 void CMacroTable::resetContent() {
     m_occupied = 0;
     m_count = 0;
+    memset(m_buckets, 0, sizeof(m_buckets));
 }
 
 //---------------------------------------------------------------

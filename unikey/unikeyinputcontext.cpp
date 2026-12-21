@@ -74,8 +74,7 @@ void UnikeyInputMethod::setOptions(UnikeyOptions *pOpt) {
 void UnikeyInputContext::setCapsState(int shiftPressed, int CapsLockOn) {
     // UnikeyCapsAll = (shiftPressed && !CapsLockOn) || (!shiftPressed &&
     // CapsLockOn);
-    capsLockOn_ = CapsLockOn;
-    shiftPressed_ = shiftPressed;
+    engine_.setCapsState(shiftPressed, CapsLockOn);
 }
 
 //--------------------------------------------
@@ -83,10 +82,6 @@ UnikeyInputContext::UnikeyInputContext(UnikeyInputMethod *im) {
     conn_ =
         im->connect<UnikeyInputMethod::Reset>([this]() { engine_.reset(); });
     engine_.setCtrlInfo(im->sharedMem());
-    engine_.setCheckKbCaseFunc([this](int *pShiftPressed, int *pCapsLockOn) {
-        *pShiftPressed = shiftPressed_;
-        *pCapsLockOn = capsLockOn_;
-    });
 }
 
 //--------------------------------------------

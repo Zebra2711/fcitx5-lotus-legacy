@@ -244,34 +244,6 @@ void UkInputProcessor::useBuiltIn(UkKeyMapping *map) {
     }
 }
 
-//-------------------------------------------
-void UkInputProcessor::keyCodeToEvent(unsigned int keyCode, UkKeyEvent &ev) {
-    ev.keyCode = keyCode;
-    if (keyCode == 0) {
-        ev.evType = vneNormal;
-        ev.vnSym = vnl_nonVnChar;
-        ev.chType = ukcWordBreak;
-    } else if (keyCode > 255) {
-        ev.evType = vneNormal;
-        ev.vnSym = IsoToVnLexi(keyCode);
-        ev.chType = (ev.vnSym == vnl_nonVnChar) ? ukcNonVn : ukcVn;
-    } else {
-        ev.chType = UkcMap[keyCode];
-        ev.evType = m_keyMap[keyCode];
-
-        if (ev.evType >= vneTone0 && ev.evType <= vneTone5) {
-            ev.tone = ev.evType - vneTone0;
-        }
-
-        if (ev.evType >= vneCount) {
-            ev.chType = ukcVn;
-            ev.vnSym = (VnLexiName)(ev.evType - vneCount);
-            ev.evType = vneMapChar;
-        } else {
-            ev.vnSym = IsoToVnLexi(keyCode);
-        }
-    }
-}
 
 //----------------------------------------------------------------
 // This method translates a key stroke to a symbol.
@@ -287,13 +259,6 @@ void UkInputProcessor::keyCodeToSymbol(unsigned int keyCode, UkKeyEvent &ev) {
     } else {
         ev.chType = UkcMap[keyCode];
     }
-}
-
-//-------------------------------------------
-UkCharType UkInputProcessor::getCharType(unsigned int keyCode) const {
-    if (keyCode > 255)
-        return (IsoToVnLexi(keyCode) == vnl_nonVnChar) ? ukcNonVn : ukcVn;
-    return UkcMap[keyCode];
 }
 
 //-------------------------------------------

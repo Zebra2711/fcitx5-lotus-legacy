@@ -835,6 +835,11 @@ namespace {
     int8_t gCSeqLookup[kConTableDim][kConTableDim][kConTableDim];
     uint8_t gValidCV[CSeqCount][VSeqCount];
     uint8_t gValidVC[VSeqCount][CSeqCount];
+    int8_t gTonePos[2][VSeqCount][2];
+    struct Utf8Enc {
+        uint8_t b[3];
+        uint8_t len;
+    } gUtf8Vn[TOTAL_VNCHARS];
 
     inline int mapVowelSymbol(VnLexiName v) {
         if (v == vnl_nonVnChar)
@@ -930,35 +935,71 @@ namespace {
                 VSeqList[p.v].conSuffix && CSeqList[p.c].suffix)
                 gValidVC[p.v][p.c] = 1;
         }
+
+        for (int style = 0; style < 2; ++style) {
+            for (int v = 0; v < VSeqCount; ++v) {
+                const VowelSeqInfo &info = VSeqList[v];
+                for (int terminated = 0; terminated < 2; ++terminated) {
+                    int pos;
+                    if (info.len == 1)
+                        pos = 0;
+                    else if (info.roofPos != -1)
+                        pos = info.roofPos;
+                    else if (info.hookPos != -1) {
+                        if (v == vs_uhoh || v == vs_uhohi ||
+                            v == vs_uhohu)
+                            pos = 1;
+                        else
+                            pos = info.hookPos;
+                    } else if (info.len == 3)
+                        pos = 1;
+                    else if (style && (v == vs_oa || v == vs_oe ||
+                                       v == vs_uy))
+                        pos = 1;
+                    else
+                        pos = terminated ? 0 : 1;
+                    gTonePos[style][v][terminated] =
+                        static_cast<int8_t>(pos);
+                }
+            }
+        }
     }
 } // namespace
 
 // TODO: auto-complete: e.g. luan -> lua^n
 
-typedef int (UkEngine::*UkKeyProc)(UkKeyEvent &ev);
-
-UkKeyProc UkKeyProcList[vneCount] = {
-    &UkEngine::processRoof,    // vneRoofAll
-    &UkEngine::processRoof,    // vneRoof_a
-    &UkEngine::processRoof,    // vneRoof_e
-    &UkEngine::processRoof,    // vneRoof_o
-    &UkEngine::processHook,    // vneHookAll
-    &UkEngine::processHook,    // vneHook_uo
-    &UkEngine::processHook,    // vneHook_u
-    &UkEngine::processHook,    // vneHook_o
-    &UkEngine::processHook,    // vneBowl
-    &UkEngine::processDd,      // vneDd
-    &UkEngine::processTone,    // vneTone0
-    &UkEngine::processTone,    // vneTone1
-    &UkEngine::processTone,    // vneTone2
-    &UkEngine::processTone,    // vneTone3
-    &UkEngine::processTone,    // vneTone4
-    &UkEngine::processTone,    // vneTone5
-    &UkEngine::processTelexW,  // vne_telex_w
-    &UkEngine::processMapChar, // vneMapChar
-    &UkEngine::processEscChar, // vneEscChar
-    &UkEngine::processAppend   // vneNormal
-};
+static inline int dispatchKeyEvent(UkEngine &engine, UkKeyEvent &ev) {
+    switch (ev.evType) {
+    case vneRoofAll:
+    case vneRoof_a:
+    case vneRoof_e:
+    case vneRoof_o:
+        return engine.processRoof(ev);
+    case vneHookAll:
+    case vneHook_uo:
+    case vneHook_u:
+    case vneHook_o:
+    case vneBowl:
+        return engine.processHook(ev);
+    case vneDd:
+        return engine.processDd(ev);
+    case vneTone0:
+    case vneTone1:
+    case vneTone2:
+    case vneTone3:
+    case vneTone4:
+    case vneTone5:
+        return engine.processTone(ev);
+    case vne_telex_w:
+        return engine.processTelexW(ev);
+    case vneMapChar:
+        return engine.processMapChar(ev);
+    case vneEscChar:
+        return engine.processEscChar(ev);
+    default:
+        return engine.processAppend(ev);
+    }
+}
 
 VowelSeq lookupVSeq(VnLexiName v1, VnLexiName v2 = vnl_nonVnChar,
                     VnLexiName v3 = vnl_nonVnChar);
@@ -1020,6 +1061,24 @@ bool isValidCVC(ConSeq c1, VowelSeq v, ConSeq c2) {
 //------------------------------------------------
 void engineClassInit() {
     initSequenceLookupTables();
+
+    for (int i = 0; i < TOTAL_VNCHARS; ++i) {
+        const UnicodeChar u = UnicodeTable[i];
+        Utf8Enc &e = gUtf8Vn[i];
+        if (u < 0x80U) {
+            e.len = 1;
+            e.b[0] = static_cast<uint8_t>(u);
+        } else if (u < 0x800U) {
+            e.len = 2;
+            e.b[0] = static_cast<uint8_t>(0xC0U | (u >> 6));
+            e.b[1] = static_cast<uint8_t>(0x80U | (u & 0x3FU));
+        } else {
+            e.len = 3;
+            e.b[0] = static_cast<uint8_t>(0xE0U | (u >> 12));
+            e.b[1] = static_cast<uint8_t>(0x80U | ((u >> 6) & 0x3FU));
+            e.b[2] = static_cast<uint8_t>(0x80U | (u & 0x3FU));
+        }
+    }
 
     for (int i = 0; i < vnl_lastChar; i++)
         IsVnVowel[i] = true;
@@ -1501,27 +1560,8 @@ int UkEngine::processHook(UkKeyEvent &ev) {
 
 //----------------------------------------------------------
 int UkEngine::getTonePosition(VowelSeq vs, bool terminated) const {
-    VowelSeqInfo &info = VSeqList[vs];
-    if (info.len == 1)
-        return 0;
-
-    if (info.roofPos != -1)
-        return info.roofPos;
-    if (info.hookPos != -1) {
-        if (vs == vs_uhoh || vs == vs_uhohi ||
-            vs == vs_uhohu) // u+o+, u+o+u, u+o+i
-            return 1;
-        return info.hookPos;
-    }
-
-    if (info.len == 3)
-        return 1;
-
-    if (m_pCtrl->options.modernStyle &&
-        (vs == vs_oa || vs == vs_oe || vs == vs_uy))
-        return 1;
-
-    return terminated ? 0 : 1;
+    const int style = m_pCtrl->options.modernStyle ? 1 : 0;
+    return gTonePos[style][vs][terminated ? 1 : 0];
 }
 
 //----------------------------------------------------------
@@ -1665,12 +1705,7 @@ inline VnLexiName vnToLower(VnLexiName x) {
 
 //----------------------------------------------------------
 int UkEngine::processMapChar(UkKeyEvent &ev) {
-    int capsLockOn = 0;
-    int shiftPressed = 0;
-    if (m_keyCheckFunc)
-        m_keyCheckFunc(&shiftPressed, &capsLockOn);
-
-    if (capsLockOn)
+    if (m_capsLockOn)
         ev.vnSym = changeCase(ev.vnSym);
 
     int ret = processAppend(ev);
@@ -1749,15 +1784,11 @@ int UkEngine::processTelexW(UkKeyEvent &ev) {
 
     int ret;
     static bool usedAsMapChar = false;
-    int capsLockOn = 0;
-    int shiftPressed = 0;
-    if (m_keyCheckFunc)
-        m_keyCheckFunc(&shiftPressed, &capsLockOn);
 
     if (usedAsMapChar) {
         ev.evType = vneMapChar;
         ev.vnSym = isupper(ev.keyCode) ? vnl_Uh : vnl_uh;
-        if (capsLockOn)
+        if (m_capsLockOn)
             ev.vnSym = changeCase(ev.vnSym);
         ev.chType = ukcVn;
         ret = processMapChar(ev);
@@ -1788,7 +1819,7 @@ int UkEngine::processTelexW(UkKeyEvent &ev) {
             m_current--;
         ev.evType = vneMapChar;
         ev.vnSym = isupper(ev.keyCode) ? vnl_Uh : vnl_uh;
-        if (capsLockOn)
+        if (m_capsLockOn)
             ev.vnSym = changeCase(ev.vnSym);
         ev.chType = ukcVn;
         usedAsMapChar = true;
@@ -1926,6 +1957,8 @@ int UkEngine::processAppend(UkKeyEvent &ev) {
 int UkEngine::appendVowel(UkKeyEvent &ev) {
     bool autoCompleted = false;
     bool complexEvent = false;
+    const bool vietKey = m_pCtrl->vietKey;
+    const bool unicodeString = m_pCtrl->charsetId == CONV_CHARSET_UNI_CSTRING;
 
     m_current++;
     WordInfo &entry = m_buffer[m_current];
@@ -1938,15 +1971,13 @@ int UkEngine::appendVowel(UkKeyEvent &ev) {
     entry.tone = (lowerSym - canSym) / 2;
     entry.keyCode = ev.keyCode;
 
-    if (m_current == 0 || !m_pCtrl->vietKey) {
+    if (m_current == 0 || !vietKey) {
         entry.form = vnw_v;
         entry.c1Offset = entry.c2Offset = -1;
         entry.vOffset = 0;
         entry.vseq = lookupVSeq(canSym);
 
-        if (!m_pCtrl->vietKey ||
-            ((m_pCtrl->charsetId != CONV_CHARSET_UNI_CSTRING) &&
-             isalpha(entry.keyCode))) {
+        if (!vietKey || (!unicodeString && ((entry.keyCode | 32U) - 'a') < 26U)) {
             return 0;
         }
         markChange(m_current);
@@ -2096,8 +2127,8 @@ int UkEngine::appendVowel(UkKeyEvent &ev) {
         return 1;
     }
 
-    if (!autoCompleted && (m_pCtrl->charsetId != CONV_CHARSET_UNI_CSTRING) &&
-        isalpha(entry.keyCode)) {
+    if (!autoCompleted && !unicodeString &&
+        ((entry.keyCode | 32U) - 'a') < 26U) {
         return 0;
     }
 
@@ -2108,6 +2139,8 @@ int UkEngine::appendVowel(UkKeyEvent &ev) {
 //----------------------------------------------------------
 int UkEngine::appendConsonnant(UkKeyEvent &ev) {
     bool complexEvent = false;
+    const bool vietKey = m_pCtrl->vietKey;
+    const bool unicodeString = m_pCtrl->charsetId == CONV_CHARSET_UNI_CSTRING;
     m_current++;
     WordInfo &entry = m_buffer[m_current];
 
@@ -2118,13 +2151,13 @@ int UkEngine::appendConsonnant(UkKeyEvent &ev) {
     entry.keyCode = ev.keyCode;
     entry.tone = 0;
 
-    if (m_current == 0 || !m_pCtrl->vietKey) {
+    if (m_current == 0 || !vietKey) {
         entry.form = vnw_c;
         entry.c1Offset = 0;
         entry.c2Offset = -1;
         entry.vOffset = -1;
         entry.cseq = lookupCSeq(lowerSym);
-        if (!m_pCtrl->vietKey || m_pCtrl->charsetId != CONV_CHARSET_UNI_CSTRING)
+        if (!vietKey || !unicodeString)
             return 0;
         markChange(m_current);
         return 1;
@@ -2140,7 +2173,7 @@ int UkEngine::appendConsonnant(UkKeyEvent &ev) {
     case vnw_nonVn:
         entry.form = vnw_nonVn;
         entry.c1Offset = entry.c2Offset = entry.vOffset = -1;
-        if (m_pCtrl->charsetId != CONV_CHARSET_UNI_CSTRING)
+        if (!unicodeString)
             return 0;
         markChange(m_current);
         return 1;
@@ -2150,7 +2183,7 @@ int UkEngine::appendConsonnant(UkKeyEvent &ev) {
         entry.c2Offset = -1;
         entry.vOffset = -1;
         entry.cseq = lookupCSeq(lowerSym);
-        if (m_pCtrl->charsetId != CONV_CHARSET_UNI_CSTRING)
+        if (!unicodeString)
             return 0;
         markChange(m_current);
         return 1;
@@ -2220,7 +2253,7 @@ int UkEngine::appendConsonnant(UkKeyEvent &ev) {
             return 1;
         }
 
-        if (m_pCtrl->charsetId != CONV_CHARSET_UNI_CSTRING)
+        if (!unicodeString)
             return 0;
         markChange(m_current);
         return 1;
@@ -2271,13 +2304,13 @@ int UkEngine::appendConsonnant(UkKeyEvent &ev) {
             }
             entry.cseq = newCs;
         }
-        if (m_pCtrl->charsetId != CONV_CHARSET_UNI_CSTRING)
+        if (!unicodeString)
             return 0;
         markChange(m_current);
         return 1;
     }
 
-    if (m_pCtrl->charsetId != CONV_CHARSET_UNI_CSTRING)
+    if (!unicodeString)
         return 0;
     markChange(m_current);
     return 1;
@@ -2336,7 +2369,7 @@ int UkEngine::processNoSpellCheck(UkKeyEvent &ev) {
 //----------------------------------------------------------
 int UkEngine::process(unsigned int keyCode, int &backs, unsigned char *outBuf,
                       int &outSize, UkOutputType &outType) {
-    UkKeyEvent ev;
+    UkKeyEvent &ev = m_ev;
     prepareBuffer();
     m_backs = 0;
     m_changePos = m_current + 1;
@@ -2352,7 +2385,7 @@ int UkEngine::process(unsigned int keyCode, int &backs, unsigned char *outBuf,
 
     int ret;
     if (!m_toEscape) {
-        ret = (this->*UkKeyProcList[ev.evType])(ev);
+        ret = dispatchKeyEvent(*this, ev);
     } else {
         m_toEscape = false;
         if (m_current < 0 || ev.evType == vneNormal ||
@@ -2388,7 +2421,8 @@ int UkEngine::process(unsigned int keyCode, int &backs, unsigned char *outBuf,
     if (m_current >= 0) {
         ev.chType = m_pCtrl->input.getCharType(ev.keyCode);
         m_keyCurrent++;
-        m_keyStrokes[m_keyCurrent].ev = ev;
+        m_keyStrokes[m_keyCurrent].keyCode = ev.keyCode;
+        m_keyStrokes[m_keyCurrent].chType = static_cast<unsigned char>(ev.chType);
         m_keyStrokes[m_keyCurrent].converted = (ret && !m_keyRestored);
     }
 
@@ -2438,7 +2472,8 @@ void UkEngine::rebuildChar(VnLexiName ch, int &backs, unsigned char *outBuf,
 
     // add root char to key strokes
     m_keyCurrent++;
-    m_keyStrokes[m_keyCurrent].ev = ev;
+    m_keyStrokes[m_keyCurrent].keyCode = ev.keyCode;
+    m_keyStrokes[m_keyCurrent].chType = static_cast<unsigned char>(ev.chType);
     m_keyStrokes[m_keyCurrent].converted = true;
 
     // modify vowel
@@ -2447,7 +2482,7 @@ void UkEngine::rebuildChar(VnLexiName ch, int &backs, unsigned char *outBuf,
                                      : static_cast<VnLexiName>(noToneChar - 1));
     if (it != map.end()) {
         ev.evType = it->second;
-        (this->*UkKeyProcList[ev.evType])(ev);
+        dispatchKeyEvent(*this, ev);
     }
 
     // tone
@@ -2455,7 +2490,7 @@ void UkEngine::rebuildChar(VnLexiName ch, int &backs, unsigned char *outBuf,
     if (tone >= 1 && tone <= 5) {
         ev.evType = vneTone0 + tone;
         ev.tone = tone;
-        (this->*UkKeyProcList[ev.evType])(ev);
+        dispatchKeyEvent(*this, ev);
     }
 
     backs = m_backs;
@@ -2479,6 +2514,79 @@ VnCharset *UkEngine::getOutputCharset() const {
 }
 
 int UkEngine::writeOutput(unsigned char *outBuf, int &outSize) {
+    StdVnChar stdChar;
+    int i;
+    const int maxOut = outSize;
+
+    if (m_pCtrl->charsetId == CONV_CHARSET_XUTF8) {
+        unsigned char *p = outBuf;
+        unsigned char *const end = outBuf + maxOut;
+
+        for (i = m_changePos; i <= m_current; i++) {
+            if (m_buffer[i].vnSym != vnl_nonVnChar) {
+                stdChar = m_buffer[i].vnSym + VnStdCharOffset;
+                if (m_buffer[i].caps)
+                    stdChar--;
+                if (m_buffer[i].tone != 0)
+                    stdChar += m_buffer[i].tone * 2;
+            } else {
+                stdChar = IsoToStdVnChar(m_buffer[i].keyCode);
+            }
+            if (stdChar == INVALID_STD_CHAR)
+                continue;
+
+            if (stdChar >= VnStdCharOffset) {
+                const Utf8Enc &e = gUtf8Vn[stdChar - VnStdCharOffset];
+                if (end - p >= 4) {
+                    memcpy(p, &e, 4);
+                    p += e.len;
+                } else {
+                    const uint8_t len = e.len;
+                    if (end - p < len) {
+                        outSize = static_cast<int>(p - outBuf);
+                        return VNCONV_OUT_OF_MEMORY;
+                    }
+                    p[0] = e.b[0];
+                    if (len > 1)
+                        p[1] = e.b[1];
+                    if (len > 2)
+                        p[2] = e.b[2];
+                    p += len;
+                }
+            } else {
+                const unsigned int uChar = static_cast<UnicodeChar>(stdChar);
+                if (uChar < 0x80U) {
+                    if (p >= end) {
+                        outSize = static_cast<int>(p - outBuf);
+                        return VNCONV_OUT_OF_MEMORY;
+                    }
+                    *p++ = static_cast<unsigned char>(uChar);
+                } else if (uChar < 0x800U) {
+                    if (end - p < 2) {
+                        outSize = static_cast<int>(p - outBuf);
+                        return VNCONV_OUT_OF_MEMORY;
+                    }
+                    *p++ = static_cast<unsigned char>(0xC0U | (uChar >> 6));
+                    *p++ = static_cast<unsigned char>(0x80U | (uChar & 0x3FU));
+                } else {
+                    if (end - p < 3) {
+                        outSize = static_cast<int>(p - outBuf);
+                        return VNCONV_OUT_OF_MEMORY;
+                    }
+                    *p++ = static_cast<unsigned char>(0xE0U | (uChar >> 12));
+                    *p++ = static_cast<unsigned char>(0x80U | ((uChar >> 6) & 0x3FU));
+                    *p++ = static_cast<unsigned char>(0x80U | (uChar & 0x3FU));
+                }
+            }
+        }
+        outSize = static_cast<int>(p - outBuf);
+        return 0;
+    }
+
+    return writeOutputSlow(outBuf, outSize);
+}
+
+int UkEngine::writeOutputSlow(unsigned char *outBuf, int &outSize) {
     StdVnChar stdChar;
     int i, bytesWritten;
     int ret = 1;
@@ -2551,7 +2659,12 @@ int UkEngine::getSeqSteps(int first, int last) const {
 //---------------------------------------------
 void UkEngine::markChange(int pos) {
     if (pos < m_changePos) {
-        m_backs += getSeqSteps(pos, m_changePos - 1);
+        const int charsetId = m_pCtrl->charsetId;
+        if (charsetId == CONV_CHARSET_XUTF8 || charsetId == CONV_CHARSET_UNICODE) {
+            m_backs += m_changePos - pos;
+        } else {
+            m_backs += getSeqSteps(pos, m_changePos - 1);
+        }
         m_changePos = pos;
     }
 }
@@ -2569,7 +2682,7 @@ void UkEngine::synchKeyStrokeBuffer() {
         // so we also need to move key stroke pointer backward to corresponding
         // word break
         while (m_keyCurrent >= 0 &&
-               m_keyStrokes[m_keyCurrent].ev.chType != ukcWordBreak) {
+               m_keyStrokes[m_keyCurrent].chType != ukcWordBreak) {
             m_keyCurrent--;
         }
     }
@@ -2657,7 +2770,8 @@ UkEngine::UkEngine() {
     m_current = -1;
     m_keyCurrent = -1;
     m_singleMode = false;
-    m_keyCheckFunc = 0;
+    m_shiftPressed = 0;
+    m_capsLockOn = 0;
     m_reverted = false;
     m_toEscape = false;
     m_keyRestored = false;
@@ -2668,33 +2782,29 @@ UkEngine::UkEngine() {
 //----------------------------------------------------
 // make sure there are at least 10 entries available
 //----------------------------------------------------
-void UkEngine::prepareBuffer() {
+void UkEngine::prepareBufferSlow() {
     int rid;
-    // prepare symbol buffer
-    if (m_current >= 0 && m_current + 10 >= m_bufSize) {
-        // Get rid of at least half of the current entries
-        // don't get rid from the middle of a word.
-        for (rid = m_current / 2;
-             m_buffer[rid].form != vnw_empty && rid < m_current; rid++)
-            ;
-        if (rid == m_current) {
-            m_current = -1;
-        } else {
-            rid++;
-            memmove(m_buffer, m_buffer + rid,
-                    (m_current - rid + 1) * sizeof(WordInfo));
-            m_current -= rid;
-        }
+    // Get rid of at least half of the current entries
+    // don't get rid from the middle of a word.
+    for (rid = m_current / 2;
+         m_buffer[rid].form != vnw_empty && rid < m_current; rid++)
+        ;
+    if (rid == m_current) {
+        m_current = -1;
+    } else {
+        rid++;
+        memmove(m_buffer, m_buffer + rid,
+                (m_current - rid + 1) * sizeof(WordInfo));
+        m_current -= rid;
     }
+}
 
-    // prepare key stroke buffer
-    if (m_keyCurrent > 0 && m_keyCurrent + 1 >= m_keyBufSize) {
-        // Get rid of at least half of the current entries
-        rid = m_keyCurrent / 2;
-        memmove(m_keyStrokes, m_keyStrokes + rid,
-                (m_keyCurrent - rid + 1) * sizeof(m_keyStrokes[0]));
-        m_keyCurrent -= rid;
-    }
+void UkEngine::prepareKeyBufferSlow() {
+    // Get rid of at least half of the current entries
+    const int rid = m_keyCurrent / 2;
+    memmove(m_keyStrokes, m_keyStrokes + rid,
+            (m_keyCurrent - rid + 1) * sizeof(m_keyStrokes[0]));
+    m_keyCurrent -= rid;
 }
 
 #define ENTER_CHAR 13
@@ -2702,21 +2812,15 @@ enum VnCaseType { VnCaseNoChange, VnCaseAllCapital, VnCaseAllSmall };
 
 //----------------------------------------------------
 int UkEngine::macroMatch(UkKeyEvent &ev) {
-    int capsLockOn = 0;
-    int shiftPressed = 0;
-    if (m_keyCheckFunc)
-        m_keyCheckFunc(&shiftPressed, &capsLockOn);
-
-    if (shiftPressed && (ev.keyCode == ' ' || ev.keyCode == ENTER_CHAR))
+    if (m_shiftPressed && (ev.keyCode == ' ' || ev.keyCode == ENTER_CHAR))
         return 0;
 
     const StdVnChar *pMacText = NULL;
     StdVnChar key[MAX_MACRO_KEY_LEN + 1];
     StdVnChar *pKeyStart;
 
-    // Use static macro text so we can gain a bit of performance
-    // by avoiding memory allocation each time this function is called
-    static StdVnChar macroText[MAX_MACRO_TEXT_LEN + 1];
+    // Local buffer avoids mutable global state; this runs only at word end.
+    StdVnChar macroText[MAX_MACRO_TEXT_LEN + 1];
 
     int i, j;
 
@@ -2846,7 +2950,7 @@ int UkEngine::restoreKeyStrokes(int &backs, unsigned char *outBuf, int &outSize,
     int keyStart;
     bool converted = false;
     for (keyStart = m_keyCurrent;
-         keyStart >= 0 && m_keyStrokes[keyStart].ev.chType != ukcWordBreak;
+         keyStart >= 0 && m_keyStrokes[keyStart].chType != ukcWordBreak;
          keyStart--) {
         if (m_keyStrokes[keyStart].converted) {
             converted = true;
@@ -2874,9 +2978,9 @@ int UkEngine::restoreKeyStrokes(int &backs, unsigned char *outBuf, int &outSize,
     m_keyRestoring = true;
     for (i = keyStart, count = 0; i <= m_keyCurrent; i++) {
         if (count < outSize) {
-            outBuf[count++] = (unsigned char)m_keyStrokes[i].ev.keyCode;
+            outBuf[count++] = (unsigned char)m_keyStrokes[i].keyCode;
         }
-        m_pCtrl->input.keyCodeToSymbol(m_keyStrokes[i].ev.keyCode, ev);
+        m_pCtrl->input.keyCodeToSymbol(m_keyStrokes[i].keyCode, ev);
         m_keyStrokes[i].converted = false;
         processAppend(ev);
     }

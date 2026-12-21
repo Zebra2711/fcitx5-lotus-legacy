@@ -17,10 +17,12 @@
 #ifndef _LOTUS_MACRO_TABLE_H_
 #define _LOTUS_MACRO_TABLE_H_
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace lotus {
 
@@ -61,8 +63,42 @@ namespace lotus {
         void set(std::string_view keyUtf8, std::string_view valueUtf8);
 
       private:
-        // Go: map[string]string, keyed by code points.
-        std::unordered_map<std::u32string, std::u32string> table_;
+        struct LoweredQuery {
+            std::u32string_view text;
+        };
+
+        struct Hash {
+            using is_transparent = void;
+
+            static std::size_t hashText(std::u32string_view text, bool lowercase) noexcept;
+
+            std::size_t operator()(const std::u32string& key) const noexcept {
+                return hashText(key, false);
+            }
+
+            std::size_t operator()(LoweredQuery query) const noexcept {
+                return hashText(query.text, true);
+            }
+        };
+
+        struct Equal {
+            using is_transparent = void;
+
+            bool operator()(const std::u32string& lhs, const std::u32string& rhs) const noexcept {
+                return lhs == rhs;
+            }
+
+            bool operator()(const std::u32string& stored, LoweredQuery query) const noexcept;
+            bool operator()(LoweredQuery query, const std::u32string& stored) const noexcept {
+                return (*this)(stored, query);
+            }
+        };
+
+        // Go: map[string]string, keyed by code points. Stored keys stay verbatim
+        // like Go's map literal; only lowercase keys match a lookup.
+        std::unordered_map<std::u32string, std::u32string, Hash, Equal> table_;
+        // Sorted copy of the stored keys for O(log N) prefix checks.
+        std::vector<std::u32string> sortedKeys_;
     };
 
 } // namespace lotus

@@ -25,6 +25,7 @@
 struct MacroDef {
     int keyOffset;
     int textOffset;
+    uint32_t keyHash;
 };
 
 #if !defined(WIN32)
@@ -49,9 +50,14 @@ public:
 protected:
     bool readHeader(FILE *f, int &version);
     void writeHeader(FILE *f);
+    void indexItem(int idx);
+    void rebuildIndex();
+
+    static constexpr int kHashBuckets = MAX_MACRO_ITEMS * 2;
 
     MacroDef m_table[MAX_MACRO_ITEMS];
     char m_macroMem[MACRO_MEM_SIZE];
+    uint16_t m_buckets[kHashBuckets];
 
     int m_count;
     int m_memSize, m_occupied;

@@ -11,7 +11,7 @@
 #include "inputproc.h"
 #include "mactab.h"
 #include "vnlexi.h"
-#include <functional>
+#include <cstdint>
 
 // This is a shared object among processes, do not put any pointer in it
 struct UkSharedMem {
@@ -31,11 +31,9 @@ struct UkSharedMem {
 
 enum VnWordForm { vnw_nonVn, vnw_empty, vnw_c, vnw_v, vnw_cv, vnw_vc, vnw_cvc };
 
-typedef std::function<void(int *pShiftPressed, int *pCapslockOn)>
-    CheckKeyboardCaseCb;
-
 struct KeyBufEntry {
-    UkKeyEvent ev;
+    unsigned int keyCode;
+    unsigned char chType;
     bool converted;
 };
 
@@ -44,8 +42,9 @@ public:
     UkEngine();
     void setCtrlInfo(UkSharedMem *p) { m_pCtrl = p; }
 
-    void setCheckKbCaseFunc(CheckKeyboardCaseCb pFunc) {
-        m_keyCheckFunc = pFunc;
+    void setCapsState(int shiftPressed, int capsLockOn) {
+        m_shiftPressed = shiftPressed;
+        m_capsLockOn = capsLockOn;
     }
 
     bool atWordBeginning() const;
@@ -83,8 +82,10 @@ public:
 
 protected:
     static bool m_classInit;
-    CheckKeyboardCaseCb m_keyCheckFunc;
+    int m_shiftPressed;
+    int m_capsLockOn;
     UkSharedMem *m_pCtrl;
+    UkKeyEvent m_ev;
 
     int m_changePos;
     int m_backs;
@@ -112,7 +113,10 @@ protected:
     struct WordInfo {
         // info for word ending at this position
         VnWordForm form;
-        int c1Offset, vOffset, c2Offset;
+        // canonical symbol, after caps, tone are removed
+        // for non-Vn, vnSym == -1
+        VnLexiName vnSym;
+        int keyCode;
 
         union {
             VowelSeq vseq;
@@ -120,11 +124,9 @@ protected:
         };
 
         // info for current symbol
-        int caps, tone;
-        // canonical symbol, after caps, tone are removed
-        // for non-Vn, vnSym == -1
-        VnLexiName vnSym;
-        int keyCode;
+        std::uint8_t caps;
+        std::int8_t  tone;
+        std::int8_t  c1Offset, vOffset, c2Offset;
     };
 
     WordInfo m_buffer[MAX_UK_ENGINE];
@@ -132,8 +134,16 @@ protected:
     int processHookWithUO(UkKeyEvent &ev);
     int macroMatch(UkKeyEvent &ev);
     void markChange(int pos);
-    void prepareBuffer(); // make sure we have a least 10 entries available
+    inline void prepareBuffer() { // make sure we have at least 10 entries available
+        if (m_current >= 0 && m_current + 10 >= m_bufSize)
+            prepareBufferSlow();
+        if (m_keyCurrent > 0 && m_keyCurrent + 1 >= m_keyBufSize)
+            prepareKeyBufferSlow();
+    }
+    void prepareBufferSlow();
+    void prepareKeyBufferSlow();
     int writeOutput(unsigned char *outBuf, int &outSize);
+    int writeOutputSlow(unsigned char *outBuf, int &outSize);
     VnCharset *getOutputCharset() const;
     // int getSeqLength(int first, int last);
     int getSeqSteps(int first, int last) const;

@@ -81,8 +81,6 @@ private:
     UkOutputType output_;
     UkEngine engine_;
 
-    int capsLockOn_ = 0;
-    int shiftPressed_ = 0;
 };
 
 #endif // _UNIKEY_UNIKEYINPUTCONTEXT_H_
