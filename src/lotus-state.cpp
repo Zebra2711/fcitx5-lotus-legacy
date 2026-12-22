@@ -806,10 +806,11 @@ namespace fcitx {
     }
 
     void LotusState::scheduleAfterInjection(int delayMs, std::function<void()> task) {
+        const int priority = static_cast<int>(InjectionPriority::Replacement);
         if (injectionBackend_ == InjectionBackend::X11Test) {
-            LotusX11Keyboard::instance().runAfter(delayMs, std::move(task));
+            LotusX11Keyboard::instance().runAfter(delayMs, std::move(task), priority);
         } else {
-            LotusWlrVirtualKeyboard::instance().runAfter(delayMs, std::move(task));
+            LotusWlrVirtualKeyboard::instance().runAfter(delayMs, std::move(task), priority);
         }
     }
 
