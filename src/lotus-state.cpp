@@ -844,6 +844,7 @@ namespace fcitx {
         if (currentMode() == LotusMode::SurroundingText) {
             ic_.deleteSurroundingText(-1, 1);
             lotus::fcitx_text::commit(&ic_, diffPart.addedPart, lastCommitTime_);
+            syncSurroundingEdit(diffPart.addedPart, diffPart.deletedPart.size());
         } else { // Uinput, Smooth, Preedit, etc.
             performReplacement(diffPart);
         }
@@ -1029,12 +1030,15 @@ namespace fcitx {
             return;
         }
         auto* ic = keyEvent.inputContext();
-        if ((ic == nullptr) || !ic->capabilityFlags().test(CapabilityFlag::SurroundingText)) {
-            LOTUS_WARN("Surrounding text not supported");
-            keyEvent.forward();
+        if (ic == nullptr) {
             return;
         }
 
+        // CapabilityFlag::SurroundingText is not stable during typing: fcitx5-gtk sends a new
+        // SetCapability before every key based on the toolkit's retrieve-surrounding answer, so
+        // Firefox/GTK flip it off between keys in the same word. Gating here dropped that key to
+        // a raw forward and split the word. The surrounding text cache
+        // (kept fresh by syncSurroundingEdit) is the actual source of truth.
         auto& surrounding = ic->surroundingText();
         if (!surrounding.isValid()) {
             LOTUS_WARN("Surrounding text is invalid");
@@ -1233,17 +1237,12 @@ namespace fcitx {
                 // Try uinput replacement first, fallback to deleteSurroundingText, then plain commit
                 if ((injectionUsable() || engine_.kbSender().connected()) && !oldPreBuffer_.empty()) {
                     performReplacement({.deletedPart = oldPreBuffer_, .addedPart = commitStr});
-                } else if (ic_.capabilityFlags().test(CapabilityFlag::SurroundingText)) {
-                    const auto& surrounding = ic_.surroundingText();
-                    if (surrounding.isValid()) {
-                        const size_t oldLen = oldPreBuffer_.size();
-                        if (oldLen > 0) {
-                            ic_.deleteSurroundingText(-static_cast<int>(oldLen), static_cast<int>(oldLen));
-                        }
-                        lotus::fcitx_text::commit(&ic_, commitStr, lastCommitTime_);
-                    } else {
-                        lotus::fcitx_text::commit(&ic_, commitStr, lastCommitTime_);
+                } else if (ic_.surroundingText().isValid()) {
+                    const size_t oldLen = oldPreBuffer_.size();
+                    if (oldLen > 0) {
+                        ic_.deleteSurroundingText(-static_cast<int>(oldLen), static_cast<int>(oldLen));
                     }
+                    lotus::fcitx_text::commit(&ic_, commitStr, lastCommitTime_);
                 } else {
                     lotus::fcitx_text::commit(&ic_, commitStr, lastCommitTime_);
                 }
