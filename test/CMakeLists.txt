@@ -211,6 +211,7 @@ add_lotus_headless_test(TARGET mouse_click_plan SOURCES mouse-click-plan.cpp LAB
 add_lotus_headless_test(TARGET unicode_cluster SOURCES unicode-cluster-test.cpp LABELS "unit;unicode")
 add_lotus_headless_test(TARGET nfd_terminal_commit SOURCES nfd-terminal-commit.cpp LABELS "integration;unicode" USE_KB_SOCKET)
 add_lotus_headless_test(TARGET x11_keyboard_inject SOURCES x11-keyboard-inject.cpp LABELS "integration;x11" LINK_LIBRARIES PkgConfig::XCB_XTEST PkgConfig::XCB)
+add_lotus_headless_test(TARGET non_echo_replacements SOURCES non-echo-replacements.cpp LABELS "integration;x11" LINK_LIBRARIES PkgConfig::XCB)
 add_lotus_headless_test(TARGET x11_mouse_watcher SOURCES x11-mouse-watcher.cpp LABELS "unit;x11" LINK_LIBRARIES PkgConfig::XCB_XINPUT PkgConfig::XCB_XTEST PkgConfig::XCB)
 add_lotus_headless_test(
     TARGET focus_click_no_uinput
@@ -222,6 +223,8 @@ add_lotus_headless_test(
 find_program(XVFB_RUN xvfb-run)
 if(XVFB_RUN)
     add_test(NAME x11_keyboard_inject_xvfb COMMAND ${XVFB_RUN} -a $<TARGET_FILE:x11_keyboard_inject>)
+    add_test(NAME non_echo_replacements_xvfb COMMAND ${XVFB_RUN} -a $<TARGET_FILE:non_echo_replacements>)
+    set_tests_properties(non_echo_replacements_xvfb PROPERTIES LABELS "integration;x11" TIMEOUT 30 ENVIRONMENT "LOTUS_NON_ECHO_TEST=1;WAYLAND_DISPLAY=" RESOURCE_LOCK xvfb)
     set_tests_properties(x11_keyboard_inject_xvfb PROPERTIES LABELS "integration;x11" TIMEOUT 60 ENVIRONMENT "LOTUS_X11_KEYBOARD_TEST=1" RESOURCE_LOCK xvfb)
     add_test(NAME x11_mouse_watcher_xvfb COMMAND ${XVFB_RUN} -a $<TARGET_FILE:x11_mouse_watcher>)
     set_tests_properties(x11_mouse_watcher_xvfb PROPERTIES LABELS "unit;x11" TIMEOUT 20 RESOURCE_LOCK xvfb ENVIRONMENT "LOTUS_X11_MOUSE_TEST=1")
