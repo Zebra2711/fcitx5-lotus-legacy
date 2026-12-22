@@ -416,8 +416,9 @@ namespace fcitx {
     void LotusEngine::activate(const InputMethodEntry& /*entry*/, InputContextEvent& event) {
         LOTUS_INFO("ACTIVATE START");
         auto*      ic        = event.inputContext();
-        const bool surrvalid = ic->surroundingText().isValid();
-        const bool isDbus    = getFrontendName(ic) == "dbus";
+        const std::string frontend  = getFrontendName(ic);
+        const bool        surrvalid = ic->surroundingText().isValid();
+        const bool        isDbus    = frontend == "dbus";
         syncMouseWatcher();
 
         auto& statusArea = event.inputContext()->statusArea();
@@ -429,14 +430,15 @@ namespace fcitx {
         activeContext_      = ic->watch();
         activeProgram_      = appName;
         LOTUS_INFO("App name: " + appName);
-        LOTUS_INFO("Frontend: " + getFrontendName(ic));
+        LOTUS_INFO("Frontend: " + frontend);
 
         const LotusMode targetMode = getAppRule(appName);
         LOTUS_INFO("Target mode: " + LotusModeI18NAnnotation::toString(targetMode));
 
         updateCharsetAction(event.inputContext());
 
-        state->isLibreoffice_ = (appName == "soffice");
+        state->isLibreoffice_        = (appName == "soffice");
+        state->chromiumWaylandWA_    = (frontend == "wayland" || frontend == "wayland_v2") && isChromiumFamilyProgram(appName);
         state->finishOverdueReplacement();
 
         const bool uinputMode         = isUinputMode(targetMode);
@@ -1212,7 +1214,9 @@ namespace fcitx {
         // A shared GNOME input context may now belong to a different app: never commit its old
         // composition into the newly focused field.
         state->discardForAppChange();
-        state->isLibreoffice_ = program == "soffice";
+        const std::string frontend = getFrontendName(ic);
+        state->isLibreoffice_      = program == "soffice";
+        state->chromiumWaylandWA_ = (frontend == "wayland" || frontend == "wayland_v2") && isChromiumFamilyProgram(program);
         ic->inputPanel().reset();
         setMode(getAppRule(program), ic);
         ic->updatePreedit();

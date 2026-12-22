@@ -159,6 +159,20 @@ std::string LOTUS_EXPORT programForPid(int pid);
 std::string LOTUS_EXPORT resolveProgramName(std::string_view icProgram, std::string_view focusedProgram);
 
 /**
+ * @brief Whether the running application is Chromium, Electron or CEF based.
+ *
+ * Chromium's Wayland backend (fix landed in 162, crbug 456218402) drops key events whose evdev
+ * code has no DomCode, so the persistent merged virtual-keyboard keymap must not be used for
+ * those clients. Identify them by matching the focused app name against running process names,
+ * executable paths or command lines and checking their memory maps for Chromium's icudtl.dat or
+ * CEF's libcef.so.
+ *
+ * @param program Focused application/program name.
+ * @return True when a matching Chromium-family process is running.
+ */
+bool LOTUS_EXPORT isChromiumFamilyProgram(std::string_view program);
+
+/**
  * @brief Compares two texts and computes diff.
  * @param A First text.
  * @param B Second text.

@@ -122,7 +122,8 @@ namespace fcitx {
      *
      * The text slots are merged into a persistent copy of the compositor keymap, so the compositor layout stays
      * usable and no keymap is uploaded or restored per burst. If a burst contains a code point outside the static
-     * table (or the compositor keymap is unavailable), the old temporary keymap path is used as a fallback.
+     * table, the compositor keymap is unavailable, or the client is Chromium/CEF/Electron (which drops keys whose
+     * evdev code has no DomCode mapping, crbug 456218402), the temporary per-burst keymap path is used instead.
      * Keymap bytes live in reusable memfds.
      *
      * available() only looks for the manager global; the virtual keyboard device itself is created on the first
@@ -133,7 +134,7 @@ namespace fcitx {
         static LotusWlrVirtualKeyboard& instance();
 
         bool                            emit(int backspaces, std::string_view utf8, bool trackEcho = true, bool anchorDot = false,
-                                             std::optional<uint32_t> lockedMods = std::nullopt);
+                                             std::optional<uint32_t> lockedMods = std::nullopt, bool allowMergedKeymap = true);
         [[nodiscard]] bool              injecting() const {
             return injecting_.load(std::memory_order_acquire);
         }
@@ -176,7 +177,7 @@ namespace fcitx {
         bool                                      uploadKeymapBytes(std::string_view keymap);
         bool                                      uploadMergedKeymap();
         bool                                      buildMergedKeymap();
-        bool                                      restoreBaseKeymap();
+        bool                                      restoreBaseKeymap(bool allowMergedKeymap);
         bool                                      restoreCompositorKeymap();
         static bool                               writeKeymapToFd(int fd, std::string_view keymap);
         int                                       keymapFdForUpload();
@@ -188,7 +189,7 @@ namespace fcitx {
         void                                      tapTextSlot(size_t slot, bool track);
         void                                      applyLockedModifiers(std::optional<uint32_t> lockedMods);
         bool                                      emitImpl(int count, std::string_view utf8, bool trackEcho, bool anchorDot,
-                                                           std::optional<uint32_t> lockedMods);
+                                                           std::optional<uint32_t> lockedMods, bool allowMergedKeymap);
         void                                      disconnect();
 
         WlDisplayPtr                              display_;          ///< Display opened on the first probe

@@ -572,9 +572,10 @@ namespace fcitx {
         const int         commitMs     = clampDelay(appRuleSetting_.commitInterval > 0 ? appRuleSetting_.commitInterval : *engine_.config().defaultCommitInterval);
         const uint32_t    preDelay     = computeCommitPreDelay(commitMs);
         if (!echoFrontend && vkUsable()) {
-            auto& wlr        = LotusWlrVirtualKeyboard::instance();
-            const auto lockedMods = lockedModsForWlr(engine_, ic_);
-            auto       emitNow = [&wlr, addedUtf8, lockedMods] { return wlr.emit(0, addedUtf8, true, false, lockedMods); };
+            auto&             wlr        = LotusWlrVirtualKeyboard::instance();
+            const auto        lockedMods = lockedModsForWlr(engine_, ic_);
+            const bool        allowMerged = !chromiumWaylandWA_;
+            auto              emitNow    = [&wlr, addedUtf8, lockedMods, allowMerged] { return wlr.emit(0, addedUtf8, true, false, lockedMods, allowMerged); };
             if (preDelay > 0) {
                 wlr.runAfter(static_cast<int>(preDelay), emitNow);
                 return;
@@ -641,7 +642,10 @@ namespace fcitx {
                 flushCommitBatchNow();
                 auto&             wlr        = LotusWlrVirtualKeyboard::instance();
                 const auto        lockedMods = lockedModsForWlr(engine_, ic_);
-                auto              emitNow = [&wlr, burstCount, addedUtf8, dotAnchor, lockedMods] { return wlr.emit(burstCount, addedUtf8, true, dotAnchor, lockedMods); };
+                const bool        allowMerged = !chromiumWaylandWA_;
+                auto              emitNow = [&wlr, burstCount, addedUtf8, dotAnchor, lockedMods, allowMerged] {
+                    return wlr.emit(burstCount, addedUtf8, true, dotAnchor, lockedMods, allowMerged);
+                };
                 const std::string wlrLog  = "wlr-virtual-keyboard: sent " + std::to_string(burstCount) + " backspaces + keys for [" + addedUtf8 + "]";
                 if (preDelay > 0) {
                     wlr.runAfter(static_cast<int>(preDelay), emitNow);
@@ -745,7 +749,7 @@ namespace fcitx {
     bool LotusState::injectEchoBurst(size_t count) {
         switch (injectionBackend_) {
             case InjectionBackend::WlrVirtualKeyboard:
-                return LotusWlrVirtualKeyboard::instance().emit(static_cast<int>(count), "", false, false, lockedModsForWlr(engine_, ic_));
+                return LotusWlrVirtualKeyboard::instance().emit(static_cast<int>(count), "", false, false, lockedModsForWlr(engine_, ic_), !chromiumWaylandWA_);
             case InjectionBackend::X11Test: return LotusX11Keyboard::instance().emit(static_cast<int>(count), "", static_cast<int>(burstIntervalMs_), false);
             case InjectionBackend::None: break;
         }

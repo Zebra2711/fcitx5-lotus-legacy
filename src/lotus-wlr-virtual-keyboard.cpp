@@ -588,8 +588,8 @@ namespace fcitx {
         return true;
     }
 
-    bool LotusWlrVirtualKeyboard::restoreBaseKeymap() {
-        if (!compositorKeymap_.empty()) {
+    bool LotusWlrVirtualKeyboard::restoreBaseKeymap(bool allowMergedKeymap) {
+        if (allowMergedKeymap && !compositorKeymap_.empty()) {
             if (!mergedKeymapValid_ && !buildMergedKeymap()) {
                 return restoreCompositorKeymap();
             }
@@ -750,11 +750,13 @@ namespace fcitx {
         return false;
     }
 
-    bool LotusWlrVirtualKeyboard::emit(int backspaces, std::string_view utf8, bool trackEcho, bool anchorDot, std::optional<uint32_t> lockedMods) {
-        return emitImpl(backspaces, utf8, trackEcho, anchorDot, lockedMods);
+    bool LotusWlrVirtualKeyboard::emit(int backspaces, std::string_view utf8, bool trackEcho, bool anchorDot, std::optional<uint32_t> lockedMods,
+                                       bool allowMergedKeymap) {
+        return emitImpl(backspaces, utf8, trackEcho, anchorDot, lockedMods, allowMergedKeymap);
     }
 
-    bool LotusWlrVirtualKeyboard::emitImpl(int count, std::string_view utf8, bool trackEcho, bool anchorDot, std::optional<uint32_t> lockedMods) {
+    bool LotusWlrVirtualKeyboard::emitImpl(int count, std::string_view utf8, bool trackEcho, bool anchorDot, std::optional<uint32_t> lockedMods,
+                                          bool allowMergedKeymap) {
         count = std::max(count, 0);
         std::vector<uint32_t> cps;
         if (!utf8.empty()) {
@@ -785,7 +787,7 @@ namespace fcitx {
         }
 
         const auto& table = staticTextTable();
-        bool        useMerged = !compositorKeymap_.empty();
+        bool        useMerged = allowMergedKeymap && !compositorKeymap_.empty();
         if (useMerged) {
             for (const uint32_t cp : cps) {
                 if (table.slotFor(cp) < 0) {
@@ -871,7 +873,7 @@ namespace fcitx {
         size_t pos = 0;
         if (cps.empty()) {
             // Movement-only bursts stay on the base keymap so its xkb state is not recreated.
-            if (!restoreBaseKeymap()) {
+            if (!restoreBaseKeymap(allowMergedKeymap)) {
                 ok = uploadKeymap(nullptr, 0);
             }
             if (ok) {
@@ -904,7 +906,7 @@ namespace fcitx {
             }
             // Always put the base keymap back, even when a later chunk
             // failed, so a broken burst cannot leave the text keymap behind.
-            restoreBaseKeymap();
+            restoreBaseKeymap(allowMergedKeymap);
             applyLockedModifiers(lockedMods);
         }
         if (wl_display_roundtrip(display_.get()) < 0) {

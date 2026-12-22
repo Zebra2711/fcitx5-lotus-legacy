@@ -202,6 +202,7 @@ namespace fcitx {
         bool                                  shiftRightHeld_        = false; ///< Live Shift_R press state tracked from key events
         bool                                  macroSkip_             = false; ///< Macro disabled for the current word
         bool                                  isLibreoffice_         = false;
+        bool                                  chromiumWaylandWA_     = false; ///< Use standard-keycode keymap fallback for Chromium/CEF/Electron
         int64_t                               replacementDeadlineMs_ = 0; ///< ms by which every injected backspace must be echoed (0 = no replacement in flight)
         int64_t                               replacementEchoGrace_  = 0; ///< deadline grace re-armed on each echo
         uint64_t                              replacementToken_      = 0; ///< invalidates a queued virtual-keyboard completion

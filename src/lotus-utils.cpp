@@ -23,7 +23,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
 
 std::atomic<fcitx::LotusMode> g_realMode{fcitx::LotusMode::Smooth};
 std::atomic<bool>             g_mouseClicked{false};
@@ -140,6 +145,89 @@ std::string resolveProgramName(std::string_view icProgram, std::string_view focu
         return std::string(icProgram);
     }
     return std::string(focusedProgram);
+}
+
+namespace {
+    std::string lowerAscii(std::string_view input) {
+        std::string out(input);
+        for (char& ch : out) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        return out;
+    }
+
+    bool processIsChromiumFamily(int pid) {
+        std::array<char, 64> path{};
+        std::snprintf(path.data(), path.size(), "/proc/%d/maps", pid);
+        std::unique_ptr<FILE, int (*)(FILE*)> file(std::fopen(path.data(), "r"), &std::fclose);
+        if (!file) {
+            return false;
+        }
+        std::array<char, 4096> line{};
+        while (std::fgets(line.data(), static_cast<int>(line.size()), file.get()) != nullptr) {
+            const std::string_view entry(line.data());
+            // Chromium/Electron/QtWebEngine memory-map icudtl.dat; CEF maps libcef.so.
+            if (entry.find("icudtl.dat") != std::string_view::npos || entry.find("libcef.so") != std::string_view::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Electron apps share the `electron` comm, so the desktop app id only appears in the
+    // executable path or the command line (e.g. `electron /usr/lib/obsidian/app.asar`).
+    std::string processAppNames(int pid) {
+        std::string names = programForPid(pid);
+        std::array<char, 64> path{};
+        std::snprintf(path.data(), path.size(), "/proc/%d/exe", pid);
+        std::array<char, 1024> target{};
+        const ssize_t          exeLen = ::readlink(path.data(), target.data(), target.size() - 1);
+        if (exeLen > 0) {
+            names.push_back(' ');
+            names.append(target.data(), static_cast<size_t>(exeLen));
+        }
+        std::snprintf(path.data(), path.size(), "/proc/%d/cmdline", pid);
+        std::unique_ptr<FILE, int (*)(FILE*)> file(std::fopen(path.data(), "r"), &std::fclose);
+        if (file) {
+            std::array<char, 4096> cmdline{};
+            const size_t           read = std::fread(cmdline.data(), 1, cmdline.size() - 1, file.get());
+            cmdline[read]               = '\0';
+            names.push_back(' ');
+            names.append(cmdline.data(), read);
+        }
+        return lowerAscii(names);
+    }
+} // namespace
+
+bool isChromiumFamilyProgram(std::string_view program) {
+    if (program.empty()) {
+        return false;
+    }
+    const std::string name = lowerAscii(program);
+    std::array<std::string_view, 2> candidates{name};
+    size_t                          candidateCount = 1;
+    if (const auto dot = name.rfind('.'); dot != std::string::npos && dot + 1 < name.size()) {
+        candidates[candidateCount++] = std::string_view(name).substr(dot + 1);
+    }
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it("/proc", ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string entry = it->path().filename().string();
+        if (entry.empty() || !std::ranges::all_of(entry, [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+            continue;
+        }
+        const int         pid    = std::atoi(entry.c_str());
+        const std::string names  = processAppNames(pid);
+        if (names.empty()) {
+            continue;
+        }
+        const bool matches = std::ranges::any_of(candidates.begin(), candidates.begin() + candidateCount, [&names](std::string_view candidate) {
+            return candidate.size() >= 4 && names.find(candidate) != std::string_view::npos;
+        });
+        if (matches && processIsChromiumFamily(pid)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool isCombiningMark(char32_t codePoint) {
