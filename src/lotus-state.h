@@ -17,6 +17,7 @@
 
 #include "emoji-entry.h"
 #include "lotus-input-backend.hpp"
+#include "lotus-injection-scheduler.h"
 #include "lotus-key-buffer.h"
 #include "common-protocol.h"
 #include "lotus-utils.h"
@@ -188,6 +189,10 @@ namespace fcitx {
         std::u32string                        emojiBuffer_;
         std::vector<EmojiEntry>               emojiCandidates_;
         KeyBuffer                             bufferedKeys_; ///< Keystrokes buffered during replacement
+        LotusInjectionScheduler               injectionScheduler_; ///< Echo-clocked pacing, deadlines, backoff and coalescing
+        bool                                  hasPendingReplacement_ = false;
+        std::u32string                        pendingReplacementDeleted_;
+        std::u32string                        pendingReplacementAdded_;
         bool                                  isPrevSpace_           = false;
         bool                                  isPrevHyphen_          = false;
         bool                                  shouldCapitalize_      = false;
@@ -386,6 +391,19 @@ namespace fcitx {
          * @return True if event was handled.
          */
         bool handleUInputKeyPress(KeyEvent& event, KeySym currentSym);
+
+        /**
+         * @brief Records the size of an injected burst for the echo clock.
+         * @param count Number of key events sent.
+         * @param delayMs Configured delay before the backend actually sends the burst.
+         */
+        void recordInjectionSend(size_t count, int64_t delayMs = 0);
+
+        /**
+         * @brief Starts the most recent replacement coalesced while another was in flight.
+         * @return True when a pending replacement was started.
+         */
+        bool startPendingReplacement();
 
         /**
          * @brief Completes an in-flight replacement after all echoed events arrived.
