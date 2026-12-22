@@ -489,6 +489,16 @@ namespace fcitx {
         void handleSurroundingText(KeyEvent& keyEvent, KeySym currentSym);
 
         /**
+         * @brief Mirrors an edit this addon just made into fcitx's surrounding text cache.
+         *
+         * Clients refresh surrounding text asynchronously. Until that update arrives the cached
+         * text is stale, so the next key would compute the wrong word and corrupt the field.
+         * @param added Text inserted at the cursor.
+         * @param deletedChars Code points deleted before the cursor.
+         */
+        void syncSurroundingEdit(std::u32string_view added, size_t deletedChars);
+
+        /**
          * @brief Handles Off mode with macro shadow processing.
          * @param keyEvent The key event.
          * @param currentSym Current key symbol.

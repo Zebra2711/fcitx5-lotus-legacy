@@ -37,7 +37,7 @@
 
 namespace fcitx {
     constexpr int      kMaxScanLength              = 15;
-    constexpr int64_t  kReplacementAckSlackMs      = 200;
+    constexpr int64_t  kReplacementAckSlackMs      = 400;
     constexpr int64_t  kMouseClickWatchdogMs       = 200; ///< Time a client gets to reset itself after a click
     constexpr int64_t  kMinEchoCommitOrderWindowMs = 50;  ///< Keep printable keys on D-Bus right after commitString so forward() cannot overtake it
 
@@ -989,9 +989,45 @@ namespace fcitx {
         oldPreBuffer_ = preeditStr;
     }
 
-    void LotusState::handleSurroundingText(KeyEvent& keyEvent, KeySym currentSym) {
-        if (forwardSpecialKey(keyEvent, currentSym))
+    void LotusState::syncSurroundingEdit(std::u32string_view added, size_t deletedChars) {
+        auto& surrounding = ic_.surroundingText();
+        if (!surrounding.isValid()) {
             return;
+        }
+        // A selection means the client owns the replacement; never guess its offsets.
+        if (surrounding.anchor() != surrounding.cursor()) {
+            surrounding.invalidate();
+            return;
+        }
+        const std::string& text   = surrounding.text();
+        const size_t       textLen = lotus::utf8::length(text);
+        const size_t       cursor  = surrounding.cursor();
+        if (cursor > textLen) {
+            surrounding.invalidate();
+            return;
+        }
+        const size_t      delChars   = std::min(deletedChars, cursor);
+        const size_t      startChars = cursor - delChars;
+        const size_t      startBytes = utf8::ncharByteLength(text.begin(), startChars);
+        const size_t      cursorBytes = utf8::ncharByteLength(text.begin(), cursor);
+        const std::string inserted   = lotus::utf8::encode(added);
+        std::string       newText;
+        newText.reserve(text.size() - (cursorBytes - startBytes) + inserted.size());
+        newText.append(text, 0, startBytes);
+        newText += inserted;
+        newText.append(text, cursorBytes, std::string::npos);
+        const unsigned int newCursor = static_cast<unsigned int>(startChars + added.size());
+        surrounding.setText(newText, newCursor, newCursor);
+    }
+
+    void LotusState::handleSurroundingText(KeyEvent& keyEvent, KeySym currentSym) {
+        if (forwardSpecialKey(keyEvent, currentSym)) {
+            // Cursor moves/Tab/Escape/Delete desync the cached text; let the client refresh it.
+            if (!keyEvent.rawKey().isModifier() && keyEvent.inputContext() != nullptr) {
+                keyEvent.inputContext()->surroundingText().invalidate();
+            }
+            return;
+        }
         auto* ic = keyEvent.inputContext();
         if ((ic == nullptr) || !ic->capabilityFlags().test(CapabilityFlag::SurroundingText)) {
             LOTUS_WARN("Surrounding text not supported");
@@ -999,7 +1035,7 @@ namespace fcitx {
             return;
         }
 
-        const auto& surrounding = ic->surroundingText();
+        auto& surrounding = ic->surroundingText();
         if (!surrounding.isValid()) {
             LOTUS_WARN("Surrounding text is invalid");
             keyEvent.forward();
@@ -1009,6 +1045,15 @@ namespace fcitx {
         if (isBackspace(keyEvent.rawKey().sym())) {
             (*lotusEngine_).reset();
             keyEvent.forward();
+            syncSurroundingEdit({}, 1);
+            return;
+        }
+
+        // Apps report the capability before the real selection/cursor is trustworthy.
+        if (surrounding.anchor() != surrounding.cursor()) {
+            (*lotusEngine_).reset();
+            keyEvent.forward();
+            surrounding.invalidate();
             return;
         }
 
@@ -1062,6 +1107,8 @@ namespace fcitx {
 
             if (!processed) {
                 keyEvent.forward();
+                // The client inserts the forwarded key; keep the cache in step.
+                syncSurroundingEdit(lotus::fcitx_text::fromKeySym(currentSym), 0);
                 (*lotusEngine_).reset();
                 return;
             }
@@ -1075,6 +1122,7 @@ namespace fcitx {
             if (diffPart.deletedPart.empty() && diffPart.addedPart == lotus::utf8::decode(keyEvent.key().toString())) {
                 (*lotusEngine_).reset();
                 keyEvent.forward();
+                syncSurroundingEdit(diffPart.addedPart, 0);
                 return;
             }
 
@@ -1088,6 +1136,9 @@ namespace fcitx {
                 if (!diffPart.addedPart.empty()) {
                     lotus::fcitx_text::commit(ic, diffPart.addedPart, lastCommitTime_);
                 }
+                // Mirror the edit so the next key works against fresh text even when the
+                // client (Chromium/Firefox under CPU load) has not reported it yet.
+                syncSurroundingEdit(diffPart.addedPart, charsToDelete);
 
                 (*lotusEngine_).reset();
                 keyEvent.filterAndAccept();
@@ -1110,12 +1161,19 @@ namespace fcitx {
 
             if (!out.empty()) {
                 lotus::fcitx_text::commit(ic, out, lastCommitTime_);
+                if (currentMode() == LotusMode::SurroundingText) {
+                    syncSurroundingEdit(out, 0);
+                }
             }
 
             (*lotusEngine_).reset();
             keyEvent.filterAndAccept();
         } else {
             keyEvent.forward();
+            if (currentMode() == LotusMode::SurroundingText) {
+                // The client inserts the forwarded key; keep the cache in step.
+                syncSurroundingEdit(lotus::fcitx_text::fromKeySym(currentSym), 0);
+            }
         }
     }
 
@@ -1430,6 +1488,15 @@ namespace fcitx {
                 handleUInputKeyPress(keyEvent, currentSym);
                 return true;
             } else if (!keyEvent.rawKey().isModifier()) {
+                // Shortcut chords (Ctrl/Alt/Super + key) are not text: buffering them would
+                // later replay the bare character and swallow the shortcut. Leave them
+                // unaccepted so the frontend forwards the original chord while the
+                // replacement keeps running.
+                const KeyStates states = keyEvent.rawKey().states();
+                const bool       shortcutChord = states.testAny(KeyStates{KeyState::Ctrl, KeyState::Alt, KeyState::Super, KeyState::Super2});
+                if (shortcutChord) {
+                    return true;
+                }
                 // Buffer incoming keys during the short uinput replacement
                 // burst to prevent them from interfering with backspaces
                 // and the pending commit. Some non-text keys may be consumed
@@ -1437,7 +1504,7 @@ namespace fcitx {
                 // the cursor before replacement completes. This is a known
                 // limitation of the fast-typing buffer.
                 KeySym      symToBuffer   = currentSym;
-                KeyStates   stateToBuffer = keyEvent.rawKey().states();
+                KeyStates   stateToBuffer = states;
                 std::string keyUtf8Check  = Key::keySymToUTF8(symToBuffer);
                 if (!keyUtf8Check.empty()) {
                     bufferKey({.sym = symToBuffer, .state = stateToBuffer}, "replacement");
